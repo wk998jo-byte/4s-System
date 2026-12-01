@@ -1119,7 +1119,7 @@ def sign_report(
                 detail="Signing weekly reports requires Dept HSE or Admin.",
             )
     elif kind == "monthly":
-        # Both Dept HSE and Project PM sign monthly packs (separate signature slots).
+        # Monthly: Dept HSE + Admin review, then Project PM approves.
         if user.role == "dept_hse":
             if not (
                 user.capabilities.get("sign_reports")
@@ -1127,18 +1127,24 @@ def sign_report(
             ):
                 raise HTTPException(
                     status_code=403,
-                    detail="Signing monthly reports as Dept HSE requires report signing permission.",
+                    detail="Reviewing monthly reports as Dept HSE requires report signing permission.",
+                )
+        elif user.role == "admin":
+            if not user.capabilities.get("sign_monthly_reports"):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Reviewing monthly reports requires Admin permission.",
                 )
         elif user.role in {"receiver", "project_pm"}:
             if not user.capabilities.get("sign_monthly_reports"):
                 raise HTTPException(
                     status_code=403,
-                    detail="Signing monthly reports requires the Project PM role.",
+                    detail="Approving monthly reports requires the Project PM role.",
                 )
         else:
             raise HTTPException(
                 status_code=403,
-                detail="Signing monthly reports requires Dept HSE or Project PM.",
+                detail="Signing monthly reports requires Dept HSE, Admin, or Project PM.",
             )
     else:
         raise HTTPException(status_code=400, detail="This report type cannot be signed.")

@@ -31,7 +31,7 @@ def store(tmp_path, monkeypatch):
     get_settings.cache_clear()
 
 
-def add_case(store, project="Jafurah", day=date(2026, 11, 10)):
+def add_case(store, project="Jafurah", day=date(2026, 11, 15)):
     return store.create_ai_camera(AiCameraCreate(
         project_id=next(p["id"] for p in store.catalog.get("project") if p["label"] == project),
         location="Isolated test", occurred_on=day, occurred_time=time(10),
@@ -79,8 +79,13 @@ def test_legacy_empty_calendar_packets_are_retained_not_completed(store):
     assert len(old) == 210
     store._save_report_packets(old)
     reports = store.reports()
-    assert len(reports["packets"]) == 210
-    assert {p["id"] for p in reports["packets"]} == {p["id"] for p in old}
+    # Lists hide everything before 2026-11-15 (1 day + 1 week + 1 month × 5 scopes).
+    assert len(reports["packets"]) == 15
+    assert {p["id"] for p in reports["packets"]} <= {p["id"] for p in old}
+    assert all(
+        (p["b"] if p["kind"] == "monthly" else p["a"]) >= "2026-11-15"
+        for p in reports["packets"]
+    )
     assert {p["status"] for p in reports["packets"]} == {"No source data"}
     assert reports["report_counts"]["generated"] == {"daily": 0, "weekly": 0, "monthly": 0}
     assert store._report_ready_notifications() == []
@@ -95,15 +100,17 @@ def test_real_data_compiles_only_matching_periods_and_persists_counts(store):
     reports = store.reports()
     packets = reports["packets"]
     # One active day/week/month × (project + All projects); no empty calendar filler.
+    # History starts 2026-11-15; fixture "now" is that same day so week/month still compile.
     assert len(packets) == 6
     assert {p["kind"] for p in packets} == {"daily", "weekly", "monthly"}
     assert {p["scope"] for p in packets} == {"Jafurah", "All projects"}
-    assert all(p["status"] == "Generated" for p in packets if p["kind"] == "daily")
-    assert all(
-        p["status"] == "Awaiting signatures" for p in packets if p["kind"] == "weekly"
-    )
+    assert {p["a"] for p in packets if p["kind"] == "daily"} == {"2026-11-15"}
+    assert {p["a"] for p in packets if p["kind"] == "weekly"} == {"2026-11-15"}
+    assert {p["a"] for p in packets if p["kind"] == "monthly"} == {"2026-11-01"}
+    assert all(p["status"] == "Compiling" for p in packets if p["kind"] == "daily")
+    assert all(p["status"] == "Compiling" for p in packets if p["kind"] == "weekly")
     assert all(p["status"] == "Compiling" for p in packets if p["kind"] == "monthly")
-    assert reports["report_counts"]["generated"] == {"daily": 2, "weekly": 2, "monthly": 0}
+    assert reports["report_counts"]["generated"] == {"daily": 0, "weekly": 0, "monthly": 0}
     with store._sessions() as session:
         assert session.get(AppStateRow, "report_packets").value == packets
     assert store.reports()["packets"] == packets
@@ -132,56 +139,125 @@ def test_daily_cutoff_and_monthly_signatures_remain_functional(store, monkeypatc
     dailies = [p for p in store.reports()["packets"] if p["kind"] == "daily"]
     assert all(p["status"] == "Generated" for p in dailies)
     add_case(store, day=date(2026, 10, 25))
+    # October stays in storage for sign-off tests, but is hidden from report lists.
+    assert not any(
+        p.get("a") == "2026-10-01" for p in store.reports()["packets"] if p["kind"] == "monthly"
+    )
     monthly = next(
         p
-        for p in store.reports()["packets"]
+        for p in store._report_packets()
         if p["kind"] == "monthly" and p["a"] == "2026-10-01" and p["scope"] == "Jafurah"
     )
     first = store.sign_report(monthly["id"], actor="Test HSE", signature="hse.png", role="dept_hse")
-    assert first["status"] == "Awaiting PM signature"
-    signed = store.sign_report(monthly["id"], actor="Test PM", signature="pm.png", role="receiver")
+    assert first["status"] == "Awaiting Admin review"
+    with pytest.raises(ValueError, match="review"):
+        store.sign_report(
+            monthly["id"], actor="Test PM", signature="early.png", role="receiver"
+        )
+    reviewed = store.sign_report(
+        monthly["id"], actor="Test Admin", signature="admin.png", role="admin"
+    )
+    assert reviewed["status"] == "Awaiting PM approval"
+    signed = store.sign_report(
+        monthly["id"], actor="Test PM", signature="pm.png", role="receiver"
+    )
     assert signed["status"] == "Signed"
     assert store.get_report_packet(signed["id"]) == signed
 
 
-def test_weekly_signature_and_scoped_reports_remain_functional(store):
-    add_case(store)
-    add_case(store, project="Yanbu")
-    packets = store.reports(user={"projects": ["Yanbu"]})["packets"]
-    # Scoped users see Yanbu packs only — never All projects.
+def test_report_history_hides_packets_before_nov_15(store):
+    add_case(store, day=date(2026, 11, 10))
+    add_case(store, day=date(2026, 11, 15))
+    packets = store.reports()["packets"]
     assert packets
-    assert all(p["scope"] == "Yanbu" for p in packets)
-    weekly = next(p for p in packets if p["kind"] == "weekly")
+    assert all(
+        (p["b"] if p["kind"] == "monthly" else p["a"]) >= "2026-11-15"
+        for p in packets
+        if p["kind"] in {"daily", "weekly", "monthly"}
+    )
+    assert "2026-11-10" not in {p["a"] for p in packets if p["kind"] == "daily"}
+    assert "2026-11-08" not in {p["a"] for p in packets if p["kind"] == "weekly"}
+    # Storage still retains the earlier source week/day.
+    stored = store._report_packets()
+    assert "2026-11-10" in {p["a"] for p in stored if p["kind"] == "daily"}
+
+
+def test_weekly_signature_and_scoped_reports_remain_functional(store, monkeypatch):
+    # Advance past Sat 21 Nov so the Nov 15–21 week is finalized and visible.
+    monkeypatch.setattr(
+        store, "_report_local_now", lambda: datetime(2026, 11, 22, 12, tzinfo=AST)
+    )
+    add_case(store, day=date(2026, 11, 15))
+    add_case(store, project="Yanbu", day=date(2026, 11, 16))
+    scoped = store.reports(user={"projects": ["Yanbu"]})["packets"]
+    # Scoped users see Yanbu packs only — never All projects.
+    assert scoped
+    assert all(p["scope"] == "Yanbu" for p in scoped)
+    yanbu_weekly = next(p for p in scoped if p["kind"] == "weekly")
+    assert yanbu_weekly["status"] == "Awaiting HSE signature"
+    # Project weekly: Dept HSE approves alone (no Admin step).
+    with pytest.raises(ValueError, match="All projects"):
+        store.sign_report(
+            yanbu_weekly["id"], actor="Test Admin", signature="admin.png", role="admin"
+        )
+    approved = store.sign_report(
+        yanbu_weekly["id"], actor="Test HSE", signature="hse.png", role="dept_hse"
+    )
+    assert approved["status"] == "Signed"
+    assert approved.get("signed")
+    assert not approved.get("admin_signed")
+    # All projects weekly: HSE approves, then Admin confirms review.
+    all_weekly = next(
+        p
+        for p in store.reports()["packets"]
+        if p["kind"] == "weekly" and p["scope"] == "All projects"
+    )
     with pytest.raises(ValueError, match="Only Dept HSE or Admin"):
-        store.sign_report(weekly["id"], actor="Test PM", signature="pm.png", role="receiver")
-    hse = store.sign_report(weekly["id"], actor="Test HSE", signature="hse.png", role="dept_hse")
+        store.sign_report(
+            all_weekly["id"], actor="Test PM", signature="pm.png", role="receiver"
+        )
+    hse = store.sign_report(
+        all_weekly["id"], actor="Test HSE", signature="hse.png", role="dept_hse"
+    )
     assert hse["status"] == "Awaiting Admin signature"
     assert hse.get("signed")
     assert not hse.get("admin_signed")
     signed = store.sign_report(
-        weekly["id"], actor="Test Admin", signature="admin.png", role="admin"
+        all_weekly["id"], actor="Test Admin", signature="admin.png", role="admin"
     )
     assert signed["status"] == "Signed"
     assert signed.get("admin_signed")
 
 
-def test_admin_gets_weekly_report_sign_notifications(store):
-    add_case(store)
+def test_admin_gets_weekly_report_sign_notifications(store, monkeypatch):
+    monkeypatch.setattr(
+        store, "_report_local_now", lambda: datetime(2026, 11, 22, 12, tzinfo=AST)
+    )
+    add_case(store, day=date(2026, 11, 15))
     store.reports()  # compile packets
     admin = {"role": "admin", "projects": ["*"]}
+    # Admin notices appear only after HSE approves All-projects weekly.
+    before_hse = [
+        n
+        for n in store.overdue_notifications(admin)["items"]
+        if n["state"] == "report"
+    ]
+    assert before_hse == []
+    for packet in store.reports()["packets"]:
+        if packet.get("kind") != "weekly" or packet.get("scope") != "All projects":
+            continue
+        store.sign_report(
+            packet["id"], actor="Test HSE", signature="hse.png", role="dept_hse"
+        )
     notes = store.overdue_notifications(admin)
     report_notes = [n for n in notes["items"] if n["state"] == "report"]
     assert report_notes
     assert all(n["record_label"] == "Weekly report" for n in report_notes)
+    assert all(n.get("project") == "All projects" for n in report_notes)
     assert notes["counts"]["report"] == len(report_notes)
-    # After Admin signs every weekly pack, report notices clear for Admin.
     for packet in store.reports()["packets"]:
-        if packet.get("kind") != "weekly":
+        if packet.get("kind") != "weekly" or packet.get("scope") != "All projects":
             continue
-        if not packet.get("signed"):
-            store.sign_report(
-                packet["id"], actor="Test HSE", signature="hse.png", role="dept_hse"
-            )
         if not packet.get("admin_signed"):
             store.sign_report(
                 packet["id"], actor="Test Admin", signature="admin.png", role="admin"
@@ -210,8 +286,10 @@ def test_signed_and_issued_history_survives_empty_source_and_old_windows(store):
          "issued": {"by": "Test admin", "at": "2020-02-01"}, "label": "Archive"},
     ]
     store._save_report_packets(old)
-    assert store.reports()["packets"] == old
-    assert store._report_packets_snapshot() == old
+    # Pre-history packs stay stored but are hidden from lists/notifications.
+    assert store.reports()["packets"] == []
+    assert store._report_packets_snapshot() == []
+    assert {p["id"] for p in store._report_packets()} >= {"WR-ARCHIVE", "MR-ARCHIVE"}
 
 
 def test_weather_only_reports_use_real_readings_not_station_definitions(store):
@@ -225,11 +303,11 @@ def test_weather_only_reports_use_real_readings_not_station_definitions(store):
         session.commit()
     assert store.reports()["packets"] == []
     with store._sessions() as session:
-        session.add(weather_row("actual", date(2026, 11, 10), status="ok", temp_c=0))
+        session.add(weather_row("actual", date(2026, 11, 15), status="ok", temp_c=0))
         session.commit()
     packets = store.reports()["packets"]
     assert len(packets) == 6  # daily/weekly/monthly × (Jafurah + All)
-    assert {p["a"] for p in packets if p["kind"] == "daily"} == {"2026-11-10"}
+    assert {p["a"] for p in packets if p["kind"] == "daily"} == {"2026-11-15"}
 
 
 def test_register_and_inventory_round_trip(store):
@@ -256,6 +334,61 @@ def test_weekly_weather_aggregation_does_not_invent_daily_readings(store):
     assert store._packet_has_source({
         "kind": "monthly", "scope": "Jafurah", "a": "2026-11-01", "b": "2026-11-30",
     }, sources)
+
+
+def test_weekly_weather_auto_logs_after_week_ends(store, monkeypatch):
+    # Fixture "now" is Sun 15 Nov — prior week Sun 8–Sat 14 is already finalized.
+    with store._sessions() as session:
+        session.add(
+            WeatherHourlyReadingRow(
+                id="auto-wx-1",
+                station_id="WS-JF-01",
+                project="Jafurah",
+                location="Riyas Laydown",
+                observed_on=date(2026, 11, 10),
+                hour=10,
+                temp_c=36.0,
+                rh_percent=40.0,
+                heat_index=38.0,
+                status="ok",
+                updated_at=datetime(2026, 11, 10, 10, tzinfo=AST),
+            )
+        )
+        session.commit()
+    created = store.ensure_auto_weather_weekly_logs()
+    assert len(created) == 1
+    assert created[0]["project"] == "Jafurah"
+    assert created[0]["weekStartIso"] == "2026-11-08"
+    assert created[0]["submittedBy"] == "System (auto)"
+    assert created[0]["hoursLogged"] >= 1
+    # Idempotent — never duplicates or overwrites.
+    assert store.ensure_auto_weather_weekly_logs() == []
+    listed = store.list_weather_weekly_logs(["Jafurah"])
+    assert len(listed) == 1
+    assert listed[0]["id"] == created[0]["id"]
+    # Current in-progress week is not auto-logged yet.
+    monkeypatch.setattr(
+        store, "_report_local_now", lambda: datetime(2026, 11, 14, 12, tzinfo=AST)
+    )
+    with store._sessions() as session:
+        session.add(
+            WeatherHourlyReadingRow(
+                id="auto-wx-early",
+                station_id="WS-JF-01",
+                project="Jafurah",
+                location="Riyas Laydown",
+                observed_on=date(2026, 11, 14),
+                hour=9,
+                temp_c=34.0,
+                rh_percent=35.0,
+                heat_index=35.0,
+                status="ok",
+                updated_at=datetime(2026, 11, 14, 9, tzinfo=AST),
+            )
+        )
+        session.commit()
+    # Saturday noon is before default dailyAt 23:59 — week still open.
+    assert store.ensure_auto_weather_weekly_logs() == []
 
 
 def test_transfer_is_saved_not_synthesized_and_receipt_survives_reload(store):

@@ -547,7 +547,15 @@ export function AppShell({
       <div className="main-v1">
         <header className="topbar-v1">
           <div className="crumb">
-            SCC Platform / <b>{routeTitle(route) || title}</b>
+            <a
+              className="crumb-home"
+              href={href({ name: "dashboard", tab: "summary" })}
+              title="Back to Dashboard"
+            >
+              SCC Platform
+            </a>
+            {" / "}
+            <b>{routeTitle(route) || title}</b>
           </div>
           <span className="sp" />
           <span className="tagx" title="Project access">

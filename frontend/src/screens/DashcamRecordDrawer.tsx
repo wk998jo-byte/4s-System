@@ -275,6 +275,9 @@ export function DashcamRecordDrawer({
       ? `Dept: ${row.department}`
       : "…";
 
+  const isRental =
+    Boolean(row) &&
+    (field(row!, "rental_driver") === "true" || Boolean(row!.fields?.rental_driver));
   const pairs = row
     ? [
         ["Assign to", row.project ? "Project" : row.department ? "Department" : "—"],
@@ -290,7 +293,10 @@ export function DashcamRecordDrawer({
             .filter(Boolean)
             .join(" / ") || "—",
         ],
-        ["Rental", field(row, "rental_driver") === "true" || row.fields?.rental_driver ? "Yes" : "No"],
+        ["Rental", isRental ? "Yes" : "No"],
+        ...(isRental
+          ? ([["Iqama number", field(row, "iqama_number") || "—"]] as [string, string][])
+          : []),
         ["Date", `${formatDay(row.date)} (Week ${row.week_number})`],
         ["Time", field(row, "occurred_time") || "—"],
         ["Violation", field(row, "violation_type") || "—"],

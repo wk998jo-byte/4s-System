@@ -36,6 +36,14 @@ def gate(store, monkeypatch):
     # Each synthetic database also needs its own in-process login limiter.
     # Keep throttling enabled; don't carry one fixture's logins into the next.
     monkeypatch.setattr("app.services.rate_limit._auth_limiter", None)
+    # Isolation suite uses Oct packets for finalized monthly/weekly sign flows;
+    # production history floor stays 2026-11-15 (covered in data_accuracy).
+    from datetime import date as date_cls
+
+    monkeypatch.setattr(
+        "app.services.platform_store.REPORT_HISTORY_START",
+        date_cls(2026, 1, 1),
+    )
     get_settings.cache_clear()
     identities = {
         "pm_a": ("receiver", ["Yanbu"]),
@@ -263,22 +271,65 @@ def test_authorized_receipt_and_dual_signature_workflow(gate):
     )
     assert response.status_code == 200
     assert response.json()["status"] == "received"
-    weekly = objects["weekly_Yanbu"]["id"]
-    # Weekly reports need the HSE and the Admin co-signature.
-    assert client.post(f"/api/v1/reports/{weekly}/sign", headers=headers["hse_a"],
-                       json={"signature_image": "test-hse.png"}).json()["status"] == "Awaiting Admin signature"
-    assert client.post(f"/api/v1/reports/{weekly}/sign", headers=headers["admin"],
-                       json={"signature_image": "test-admin.png"}).json()["status"] == "Signed"
+    # Project weekly: Yanbu HSE can approve; Admin cannot confirm project packs.
+    yanbu_weekly = objects["weekly_Yanbu"]["id"]
+    denied_admin = client.post(
+        f"/api/v1/reports/{yanbu_weekly}/sign",
+        headers=headers["admin"],
+        json={"signature_image": "test-admin.png"},
+    )
+    assert denied_admin.status_code == 400
+    assert "All projects" in denied_admin.json()["error"]["message"]
+    assert client.post(
+        f"/api/v1/reports/{yanbu_weekly}/sign",
+        headers=headers["hse_a"],
+        json={"signature_image": "test-hse.png"},
+    ).json()["status"] == "Signed"
+    # Scoped HSE cannot see / sign All projects.
+    weekly = next(
+        p["id"]
+        for p in store.reports()["packets"]
+        if p["kind"] == "weekly" and p["scope"] == "All projects" and p["a"].startswith("2026-10")
+    )
+    denied_hse_all = client.post(
+        f"/api/v1/reports/{weekly}/sign",
+        headers=headers["hse_a"],
+        json={"signature_image": "test-hse.png"},
+    )
+    assert denied_hse_all.status_code == 403
+    # All-projects weekly: HSE approval (store) then Admin confirmation (API).
+    assert (
+        store.sign_report(
+            weekly, actor="Test HSE", signature="test-hse-all.png", role="dept_hse"
+        )["status"]
+        == "Awaiting Admin signature"
+    )
+    assert client.post(
+        f"/api/v1/reports/{weekly}/sign",
+        headers=headers["admin"],
+        json={"signature_image": "test-admin.png"},
+    ).json()["status"] == "Signed"
     monthly = objects["monthly_Yanbu"]["id"]
     first = client.post(f"/api/v1/reports/{monthly}/sign", headers=headers["hse_a"],
                         json={"signature_image": "test-hse.png"})
     assert first.status_code == 200
-    assert first.json()["status"] == "Awaiting PM signature"
-    final = client.post(f"/api/v1/reports/{monthly}/sign", headers=headers["pm_a"],
-                        json={"signature_image": "test-pm.png"})
+    assert first.json()["status"] == "Awaiting Admin review"
+    reviewed = client.post(
+        f"/api/v1/reports/{monthly}/sign",
+        headers=headers["admin"],
+        json={"signature_image": "test-admin-monthly.png"},
+    )
+    assert reviewed.status_code == 200
+    assert reviewed.json()["status"] == "Awaiting PM approval"
+    final = client.post(
+        f"/api/v1/reports/{monthly}/sign",
+        headers=headers["pm_a"],
+        json={"signature_image": "test-pm.png"},
+    )
     assert final.status_code == 200
     assert final.json()["status"] == "Signed"
     assert store.find_saved_report_packet(monthly)["pm_signed"]
+    assert store.find_saved_report_packet(monthly)["admin_signed"]
     after = database_snapshot(store)
     for table in ("users", "contacts", "list_items", "asset_classifications", "cases"):
         assert after[table] == before[table]
@@ -304,11 +355,19 @@ def test_admin_retains_existing_global_permissions_without_new_sign_or_receive_r
     daily = [p for p in reports["packets"] if p["kind"] == "daily"]
     assert any(p["scope"] == "All projects" for p in daily)
     assert {"Yanbu", "Jafurah"} <= {p["scope"] for p in daily}
+    # Admin may review monthly reports, but still cannot receive hardware transfers.
+    monthly_sign = client.post(
+        f"/api/v1/reports/{objects['monthly_Jafurah']['id']}/sign",
+        headers=headers[identity],
+        json={"signature_image": "test-admin-monthly-review.png"},
+    )
+    assert monthly_sign.status_code == 200
+    assert monthly_sign.json().get("admin_signed")
     before = database_snapshot(gate[1])
-    assert client.post(f"/api/v1/reports/{objects['monthly_Jafurah']['id']}/sign",
-                       headers=headers[identity], json={"signature_image": "test.png"}).status_code == 403
-    assert client.post(f"/api/v1/hw/transfers/{saved.json()['item']['id']}/receive",
-                       headers=headers[identity]).status_code == 403
+    assert client.post(
+        f"/api/v1/hw/transfers/{saved.json()['item']['id']}/receive",
+        headers=headers[identity],
+    ).status_code == 403
     assert database_snapshot(gate[1]) == before
 
 
@@ -372,16 +431,43 @@ def test_missing_transfer_destination_never_falls_back_to_source(gate):
 
 
 def test_report_notifications_follow_assignments(gate):
-    _, store, _, _ = gate
-    for role, method in (("receiver", store._pm_report_ready_notifications),
-                         ("dept_hse", store._hse_report_ready_notifications)):
-        notifications = method({"role": role, "projects": ["Yanbu"]})
-        assert notifications
-        assert all(n["project"] == "Yanbu" for n in notifications)
-        # Missing assignment is not a global grant.
-        assert method({"role": role, "projects": None}) == []
-        all_access = method({"role": role, "projects": ["*"]})
-        assert {n["project"] for n in all_access} >= {"Yanbu", "Jafurah"}
+    _, store, _, objects = gate
+    hse_notes = store._hse_report_ready_notifications(
+        {"role": "dept_hse", "projects": ["Yanbu"]}
+    )
+    assert hse_notes
+    assert all(n["project"] == "Yanbu" for n in hse_notes)
+    assert store._hse_report_ready_notifications(
+        {"role": "dept_hse", "projects": None}
+    ) == []
+    hse_all = store._hse_report_ready_notifications(
+        {"role": "dept_hse", "projects": ["*"]}
+    )
+    assert {n["project"] for n in hse_all} >= {"Yanbu", "Jafurah"}
+
+    # PM sees monthly only after both HSE and Admin have reviewed.
+    assert (
+        store._pm_report_ready_notifications(
+            {"role": "receiver", "projects": ["Yanbu"]}
+        )
+        == []
+    )
+    monthly = objects["monthly_Yanbu"]["id"]
+    store.sign_report(monthly, actor="Test HSE", signature="hse.png", role="dept_hse")
+    store.sign_report(
+        monthly, actor="Test Admin", signature="admin.png", role="admin"
+    )
+    pm_notes = store._pm_report_ready_notifications(
+        {"role": "receiver", "projects": ["Yanbu"]}
+    )
+    assert pm_notes
+    assert all(n["project"] == "Yanbu" for n in pm_notes)
+    assert store._pm_report_ready_notifications(
+        {"role": "receiver", "projects": None}
+    ) == []
+    # Admin still has monthly reviews pending on other projects.
+    admin_notes = store._admin_report_ready_notifications({"role": "admin"})
+    assert any(n["project"] == "Jafurah" for n in admin_notes)
 
 
 @pytest.mark.parametrize(

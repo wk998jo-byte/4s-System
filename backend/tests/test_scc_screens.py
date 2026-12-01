@@ -71,6 +71,51 @@ def test_speed_generates_alert_summary() -> None:
     assert row["fields"]["exceedance_kmh"] == 18
 
 
+def test_speed_edit_recalculates_exceedance_and_summary() -> None:
+    from datetime import date, time
+    from types import SimpleNamespace
+
+    from app.schemas.scc import SpeedCreate
+
+    store = PlatformStore()
+    project = store.catalog.get("project")[0]["id"]
+    row = store.create_speed(
+        SpeedCreate(
+            assign_to="project",
+            project_id=project,
+            speed_violation_type_id=store.catalog.get("speed_violation_type")[1]["id"],
+            vehicle_type_id=store.catalog.get("vehicle_type")[0]["id"],
+            model_id=store.catalog.get("model")[1]["id"],
+            asset_number="A-1",
+            driver_name="Test Driver",
+            driver_badge_number="B-1",
+            location_coordinates="26.3, 50.1",
+            occurred_on=date.today(),
+            occurred_time=time(11, 0),
+            permitted_speed_kmh=80,
+            vehicle_speed_kmh=84,
+            reported_by="Rose",
+        )
+    )
+    assert row["fields"]["exceedance_kmh"] == 4
+    updated = store.update_case_admin(
+        row["id"],
+        SimpleNamespace(
+            project=None,
+            department=None,
+            title=None,
+            occurred_on=None,
+            risk_level=None,
+            fields={"vehicle_speed_kmh": 86},
+        ),
+    )
+    assert updated is not None
+    assert updated["fields"]["vehicle_speed_kmh"] == 86
+    assert updated["fields"]["exceedance_kmh"] == 6
+    assert "Recorded speed: 86 km/h" in updated["fields"]["alert_summary"]
+    assert "Exceedance: 6 km/h" in updated["fields"]["alert_summary"]
+
+
 def test_rental_requires_iqama() -> None:
     from datetime import date, time
 

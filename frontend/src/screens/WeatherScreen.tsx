@@ -1903,7 +1903,8 @@ export function WeatherScreen() {
             <div>
               <h3>Weekly weather logs</h3>
               <p className="sub">
-                One log per project per week, compiled from the hourly readings
+                Auto-logged at week end from hourly readings · optional manual
+                submit for remarks
                 {!hasAllProjectAccess
                   ? ` · showing ${accessProjects.join(", ")} only`
                   : ""}

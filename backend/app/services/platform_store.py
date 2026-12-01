@@ -63,6 +63,9 @@ try:
     AST = ZoneInfo("Asia/Riyadh")
 except ZoneInfoNotFoundError:
     AST = timezone(timedelta(hours=3))
+# Reports UI / notifications only show packets from this date onward.
+# Older packs remain stored (and signable by id) but are hidden from lists.
+REPORT_HISTORY_START = date(2026, 11, 15)
 ITQAN_CLOSE_OUT = "The Violation has been uploaded in ITQAN"
 ITQAN_STATUS_DEFAULT = "Under Announcement"
 RECOVERY_CODE_TTL_MINUTES = 15
@@ -178,6 +181,25 @@ def _sunday_week_bounds(day: date) -> tuple[date, date]:
     return start, end
 
 
+def _report_packet_visible_in_history(packet: dict, *, start: date | None = None) -> bool:
+    """True when a report packet should appear in lists/notifications.
+
+    Daily/weekly: period start on/after the history start.
+    Monthly: keep months that overlap the start date (so November stays when
+    start is mid-month).
+    """
+    floor = start or REPORT_HISTORY_START
+    floor_iso = floor.isoformat()
+    kind = str(packet.get("kind") or "")
+    a = str(packet.get("a") or "").strip()
+    b = str(packet.get("b") or "").strip()
+    if kind == "monthly":
+        return bool(b) and b >= floor_iso
+    if kind in {"daily", "weekly"}:
+        return bool(a) and a >= floor_iso
+    return True
+
+
 def _project_code(name: str, index: int = 0) -> str:
     letters = "".join(ch for ch in name.upper() if ch.isalpha())
     code = (letters[:3] or f"P{index + 1}").ljust(3, "X")[:3]
@@ -254,6 +276,32 @@ def _speed_risk_from_exceedance(exceedance: float) -> str:
     if exceedance <= 20:
         return "Medium Risk"
     return "High Risk"
+
+
+def _as_speed_kmh(value: object) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _refresh_speed_derived_fields(fields: dict, *, risk_level: str | None = None) -> str | None:
+    """Keep exceedance, alert summary, and risk aligned with stored speeds."""
+    permitted = _as_speed_kmh(fields.get("permitted_speed_kmh"))
+    recorded = _as_speed_kmh(fields.get("vehicle_speed_kmh"))
+    if permitted is None or recorded is None:
+        return risk_level
+    exceedance = recorded - permitted
+    fields["permitted_speed_kmh"] = permitted
+    fields["vehicle_speed_kmh"] = recorded
+    fields["exceedance_kmh"] = exceedance
+    kind = str(fields.get("speed_violation_type") or "")
+    vehicle = str(fields.get("vehicle_type") or "")
+    summary = _speed_summary(kind, vehicle, permitted, recorded)
+    fields["alert_summary"] = summary
+    return _speed_risk_from_exceedance(exceedance)
 
 
 def _case_dict(row: CaseRow) -> dict:
@@ -2617,6 +2665,7 @@ class PlatformStore:
             "asset_number",
             "driver_name",
             "driver_badge_number",
+            "occurred_time",
             "alert_summary",
             "iqama_number",
             "rental_driver",
@@ -2628,6 +2677,7 @@ class PlatformStore:
             "asset_number",
             "driver_name",
             "driver_badge_number",
+            "occurred_time",
             "location_coordinates",
             "permitted_speed_kmh",
             "vehicle_speed_kmh",
@@ -2692,11 +2742,27 @@ class PlatformStore:
                 year, week = week_from_date(payload.occurred_on)
                 row.week_year = year
                 row.week_number = week
+            speed_recalculated = False
+            if row.record_type == "speed" and (
+                "permitted_speed_kmh" in incoming
+                or "vehicle_speed_kmh" in incoming
+                or "speed_violation_type" in incoming
+                or "vehicle_type" in incoming
+            ):
+                derived_risk = _refresh_speed_derived_fields(
+                    fields, risk_level=row.risk_level
+                )
+                speed_recalculated = True
+                if derived_risk is not None and payload.risk_level is None:
+                    row.risk_level = derived_risk
+
             if payload.title is not None:
                 title = payload.title.strip()
                 if not title:
                     raise ValueError("Title cannot be empty.")
                 row.title = title
+            elif speed_recalculated and fields.get("alert_summary"):
+                row.title = str(fields["alert_summary"])[:200]
             elif "alert_summary" in incoming and incoming.get("alert_summary"):
                 summary = str(incoming["alert_summary"]).strip()
                 if summary:
@@ -2930,7 +2996,12 @@ class PlatformStore:
             for row in scoped
             if row["record_type"] in {"dashcam", "speed"} and row["status"] == "open"
         ]
-        review = [row for row in scoped if row["status"] == "under_process"]
+        # ITQAN imports are reviewed on the ITQAN page, not Admin Review & Records.
+        review = [
+            row
+            for row in scoped
+            if row["status"] == "under_process" and row.get("record_type") != "itqan"
+        ]
         open_sos = [
             row
             for row in scoped
@@ -3591,6 +3662,8 @@ class PlatformStore:
         }
 
     def list_weather_weekly_logs(self, projects: list[str] | None = None) -> list[dict]:
+        # Finalize any completed weeks before listing (same gate as weekly reports).
+        self.ensure_auto_weather_weekly_logs()
         with self._sessions() as session:
             query = session.query(WeatherWeeklyLogRow).order_by(
                 WeatherWeeklyLogRow.week_start.desc(),
@@ -3605,6 +3678,87 @@ class PlatformStore:
         with self._sessions() as session:
             row = session.get(WeatherWeeklyLogRow, log_id)
             return self._weekly_log_dict(row) if row else None
+
+    def ensure_auto_weather_weekly_logs(self) -> list[dict]:
+        """Persist weekly weather logs once a week ends (no manual submit needed).
+
+        Uses the same Administration weeklyDay + dailyAt gate as weekly reports.
+        Only creates missing logs when hourly readings exist; never overwrites a
+        human-submitted weekly log.
+        """
+        settings = self.get_platform_settings()
+        weekly_day = str(settings.get("weeklyDay") or "Saturday")
+        hour, minute = self._parse_daily_at(settings.get("dailyAt"))
+        now = self._report_local_now()
+        today = now.date()
+        past_cutoff = (now.hour * 60 + now.minute) >= (hour * 60 + minute)
+        compile_offset = self._weekday_offset_from_sunday(weekly_day)
+        current_sunday, _ = _sunday_week_bounds(today)
+        projects = list(dict.fromkeys(s["project"] for s in WEATHER_STATIONS))
+        created: list[dict] = []
+        # Current week + prior three: auto-log only weeks that have finalized.
+        for week_offset in range(0, 4):
+            week_start = current_sunday - timedelta(days=7 * week_offset)
+            compile_day = week_start + timedelta(days=compile_offset)
+            finalized = today > compile_day or (
+                today == compile_day and past_cutoff
+            )
+            if not finalized:
+                continue
+            for project in projects:
+                row = self._auto_persist_weather_weekly(project, week_start)
+                if row is not None:
+                    created.append(row)
+        return created
+
+    def _auto_persist_weather_weekly(
+        self, project: str, week_start: date
+    ) -> dict | None:
+        try:
+            preview = self.build_weather_weekly_preview(project, week_start)
+        except ValueError:
+            return None
+        if int(preview.get("hoursLogged") or 0) <= 0:
+            return None
+        now = datetime.now(timezone.utc)
+        with self._lock, self._sessions() as session:
+            existing = session.get(WeatherWeeklyLogRow, preview["id"])
+            if existing is None:
+                existing = (
+                    session.query(WeatherWeeklyLogRow)
+                    .filter(
+                        WeatherWeeklyLogRow.project == project,
+                        WeatherWeeklyLogRow.week_start
+                        == date.fromisoformat(preview["weekStartIso"]),
+                    )
+                    .one_or_none()
+                )
+            if existing is not None:
+                return None
+            row = WeatherWeeklyLogRow(
+                id=preview["id"],
+                project=preview["project"],
+                week_year=preview["weekYear"],
+                week_number=preview["week"],
+                week_start=date.fromisoformat(preview["weekStartIso"]),
+                week_end=date.fromisoformat(preview["weekEndIso"]),
+                location=preview["location"],
+                station_count=preview["stationCount"],
+                hours_logged=preview["hoursLogged"],
+                hours_expected=preview["hoursExpected"],
+                max_temp=preview["maxTemp"],
+                max_humidity=preview["maxHumidity"],
+                max_heat_index=preview["maxHeatIndex"],
+                highest_category=preview["highestCategory"],
+                remarks="",
+                submitted_by="System (auto)",
+                submitted_at=now,
+                days_by_station=preview["daysByStation"],
+            )
+            session.add(row)
+            session.commit()
+            session.refresh(row)
+            return self._weekly_log_dict(row)
 
     def submit_weather_weekly(self, payload) -> dict:
         preview = self.build_weather_weekly_preview(payload.project, payload.week_start)
@@ -4687,7 +4841,12 @@ class PlatformStore:
                 }
             )
         packets = self._report_packets() if allowed_set is None or allowed_set else []
-        packets = [packet for packet in packets if can_view_report(user, packet)]
+        packets = [
+            packet
+            for packet in packets
+            if can_view_report(user, packet)
+            and _report_packet_visible_in_history(packet)
+        ]
         settings = self.get_platform_settings()
         if allowed_set is not None:
             # Scoped users only receive schedule settings (not distribution contacts).
@@ -5546,6 +5705,7 @@ class PlatformStore:
                 item["status"] = self._weekly_signature_status(
                     hse_signed=bool(item.get("signed")),
                     admin_signed=bool(item.get("admin_signed")),
+                    scope=item.get("scope"),
                 )
                 continue
             if item.get("kind") != "monthly":
@@ -5555,27 +5715,69 @@ class PlatformStore:
                 continue
             item["status"] = self._monthly_signature_status(
                 hse_signed=bool(item.get("signed")),
+                admin_signed=bool(item.get("admin_signed")),
                 pm_signed=bool(item.get("pm_signed")),
+                scope=item.get("scope"),
             )
-        return items
+        return [
+            item for item in items if _report_packet_visible_in_history(item)
+        ]
 
-    def _monthly_signature_status(self, *, hse_signed: bool, pm_signed: bool) -> str:
-        if hse_signed and pm_signed:
-            return "Signed"
-        if not hse_signed and not pm_signed:
-            return "Awaiting signatures"
-        if not hse_signed:
-            return "Awaiting HSE signature"
-        return "Awaiting PM signature"
+    @staticmethod
+    def _monthly_needs_pm_approval(scope: object) -> bool:
+        """Project monthlies need PM approval; All projects is HSE + Admin review only."""
+        name = str(scope or "").strip()
+        return bool(name) and name != "All projects"
 
-    def _weekly_signature_status(self, *, hse_signed: bool, admin_signed: bool) -> str:
+    def _monthly_signature_status(
+        self,
+        *,
+        hse_signed: bool,
+        admin_signed: bool,
+        pm_signed: bool,
+        scope: object = None,
+    ) -> str:
+        # HSE + Admin mark reviewed; Project PM marks approved (project scopes only).
+        needs_pm = self._monthly_needs_pm_approval(scope)
+        if needs_pm:
+            if hse_signed and admin_signed and pm_signed:
+                return "Signed"
+            if not hse_signed and not admin_signed and not pm_signed:
+                return "Awaiting signatures"
+            if not hse_signed:
+                return "Awaiting HSE review"
+            if not admin_signed:
+                return "Awaiting Admin review"
+            return "Awaiting PM approval"
         if hse_signed and admin_signed:
             return "Signed"
         if not hse_signed and not admin_signed:
             return "Awaiting signatures"
         if not hse_signed:
-            return "Awaiting HSE signature"
-        return "Awaiting Admin signature"
+            return "Awaiting HSE review"
+        return "Awaiting Admin review"
+
+    @staticmethod
+    def _weekly_requires_admin_review(scope: object) -> bool:
+        """Admin confirms review only on the All projects weekly pack."""
+        return str(scope or "").strip() == "All projects"
+
+    def _weekly_signature_status(
+        self, *, hse_signed: bool, admin_signed: bool, scope: object = None
+    ) -> str:
+        # Dept HSE approves every weekly pack; Admin only reviews All projects.
+        needs_admin = self._weekly_requires_admin_review(scope)
+        if needs_admin:
+            if hse_signed and admin_signed:
+                return "Signed"
+            if not hse_signed and not admin_signed:
+                return "Awaiting signatures"
+            if not hse_signed:
+                return "Awaiting HSE signature"
+            return "Awaiting Admin signature"
+        if hse_signed:
+            return "Signed"
+        return "Awaiting HSE signature"
 
     def _report_ready_notifications(
         self,
@@ -5604,24 +5806,43 @@ class PlatformStore:
                 # Each role only sees packs still waiting on their own signature.
                 if for_role == "dept_hse" and packet.get("signed"):
                     continue
-                if for_role == "admin" and packet.get("admin_signed"):
-                    continue
-                if (
-                    for_role is None
-                    and packet.get("signed")
-                    and packet.get("admin_signed")
-                ):
-                    continue
+                if for_role == "admin":
+                    # Admin confirms review on All projects weekly only, after HSE approval.
+                    if not self._weekly_requires_admin_review(packet.get("scope")):
+                        continue
+                    if not packet.get("signed") or packet.get("admin_signed"):
+                        continue
+                if for_role is None:
+                    needs_admin = self._weekly_requires_admin_review(packet.get("scope"))
+                    if packet.get("signed") and (
+                        not needs_admin or packet.get("admin_signed")
+                    ):
+                        continue
             if kind == "monthly":
                 if packet.get("issued"):
                     continue
+                needs_pm = self._monthly_needs_pm_approval(packet.get("scope"))
                 # Each role only sees packs still waiting on their own signature.
                 if for_role == "dept_hse" and packet.get("signed"):
                     continue
-                if for_role in {"receiver", "project_pm"} and packet.get("pm_signed"):
-                    continue
-                if for_role is None and packet.get("signed") and packet.get("pm_signed"):
-                    continue
+                if for_role == "admin":
+                    if packet.get("admin_signed"):
+                        continue
+                if for_role in {"receiver", "project_pm"}:
+                    if not needs_pm:
+                        continue
+                    # PM approves only after HSE + Admin have reviewed.
+                    if (
+                        not packet.get("signed")
+                        or not packet.get("admin_signed")
+                        or packet.get("pm_signed")
+                    ):
+                        continue
+                if for_role is None:
+                    if packet.get("signed") and packet.get("admin_signed") and (
+                        not needs_pm or packet.get("pm_signed")
+                    ):
+                        continue
             scope = str(packet.get("scope") or "—")
             if allowed_projects is not None and scope not in allowed_projects:
                 continue
@@ -5666,24 +5887,25 @@ class PlatformStore:
         return items
 
     def _hse_report_ready_notifications(self, user: dict | None = None) -> list[dict]:
-        """Dept HSE: weekly + monthly packs awaiting HSE signature."""
+        """Dept HSE: assigned weekly + monthly packs awaiting HSE approval."""
         allowed = project_scope(user)
         return self._report_ready_notifications(
-            kinds={"weekly", "monthly"}, for_role="dept_hse",
+            kinds={"weekly", "monthly"},
+            for_role="dept_hse",
             projects=sorted(allowed) if allowed is not None else None,
         )
 
     def _admin_report_ready_notifications(self, user: dict | None = None) -> list[dict]:
-        """Admin: weekly packs awaiting Admin co-signature (all scopes)."""
-        del user  # All admins see every weekly pack still needing Admin sign.
+        """Admin: weekly All-projects confirm + monthly review notices."""
+        del user  # Admins see every pack still needing Admin review/confirm.
         return self._report_ready_notifications(
-            kinds={"weekly"},
+            kinds={"weekly", "monthly"},
             for_role="admin",
             projects=None,
         )
 
     def _pm_report_ready_notifications(self, user: dict | None = None) -> list[dict]:
-        """Project PM: monthly packs awaiting PM signature only."""
+        """Project PM: monthly packs awaiting PM approval (after HSE + Admin review)."""
         projects = project_scope(user)
         return self._report_ready_notifications(
             kinds={"monthly"},
@@ -5899,6 +6121,10 @@ class PlatformStore:
             row = session.get(AppStateRow, "report_packets")
             packets = list(row.value) if row and isinstance(row.value, list) else []
 
+        # Auto-submit completed weekly weather logs before source detection so
+        # weather-only weeks attach to weekly report packs without a button press.
+        self.ensure_auto_weather_weekly_logs()
+
         # Schedule windows are candidates only. Never create packets for empty
         # periods. Keep every saved packet, including older and signed history.
         source_days = self._report_source_days()
@@ -6033,7 +6259,12 @@ class PlatformStore:
                         {},
                     )
                 hse_signed = prev.get("signed")
-                admin_signed = prev.get("admin_signed")
+                # Admin review stamps only apply to All projects weekly.
+                admin_signed = (
+                    prev.get("admin_signed")
+                    if self._weekly_requires_admin_review(name)
+                    else None
+                )
                 if not finalized:
                     status = "Compiling"
                     hse_signed = None
@@ -6043,6 +6274,7 @@ class PlatformStore:
                     status = self._weekly_signature_status(
                         hse_signed=bool(hse_signed),
                         admin_signed=bool(admin_signed),
+                        scope=name,
                     )
                     generated_at = datetime(
                         compile_day.year,
@@ -6080,9 +6312,9 @@ class PlatformStore:
         """Build monthly schedule candidates per project, not completed reports.
 
         After Administration monthlyDay of the following month the packet moves
-        Compiling → Awaiting signatures. Dept HSE and Project PM each sign;
-        status tracks who is still needed, then Signed when both have signed.
-        (Issue / Issued is disabled.)
+        Compiling → Awaiting signatures. Dept HSE and Admin mark reviewed;
+        Project PM then approves (project scopes). Status tracks who is still
+        needed, then Signed when complete. (Issue / Issued is disabled.)
         """
         settings = self.get_platform_settings()
         monthly_day = min(10, max(1, int(settings.get("monthlyDay") or 1)))
@@ -6123,17 +6355,25 @@ class PlatformStore:
                     or {}
                 )
                 hse_signed = prev.get("signed")
-                pm_signed = prev.get("pm_signed")
+                admin_signed = prev.get("admin_signed")
+                pm_signed = (
+                    prev.get("pm_signed")
+                    if self._monthly_needs_pm_approval(name)
+                    else None
+                )
                 # Current / not-yet-due months stay Compiling.
                 if not finalized:
                     status = "Compiling"
                     hse_signed = None
+                    admin_signed = None
                     pm_signed = None
                     generated_at = None
                 else:
                     status = self._monthly_signature_status(
                         hse_signed=bool(hse_signed),
+                        admin_signed=bool(admin_signed),
                         pm_signed=bool(pm_signed),
+                        scope=name,
                     )
                     generated_at = prev.get("generated_at") or datetime(
                         ready_on.year,
@@ -6156,6 +6396,7 @@ class PlatformStore:
                     "a": a,
                     "b": b,
                     "signed": hse_signed,
+                    "admin_signed": admin_signed,
                     "pm_signed": pm_signed,
                     "issued": None,
                     "generated_at": generated_at,
@@ -6394,7 +6635,13 @@ class PlatformStore:
                     raise ValueError("This report has not been generated and cannot be signed yet.")
                 kind = item.get("kind")
                 if kind == "weekly":
-                    if role not in {"dept_hse", "admin"}:
+                    needs_admin = self._weekly_requires_admin_review(item.get("scope"))
+                    if role == "admin":
+                        if not needs_admin:
+                            raise ValueError(
+                                "Admin review confirmation is only for the All projects weekly report."
+                            )
+                    elif role != "dept_hse":
                         raise ValueError(
                             "Only Dept HSE or Admin can sign weekly reports."
                         )
@@ -6402,11 +6649,10 @@ class PlatformStore:
                         raise ValueError(
                             "This weekly report is still compiling and cannot be signed yet."
                         )
-                    if (
-                        str(item.get("status") or "") == "Signed"
-                        and item.get("signed")
-                        and item.get("admin_signed")
-                    ):
+                    fully_signed = bool(item.get("signed")) and (
+                        not needs_admin or bool(item.get("admin_signed"))
+                    )
+                    if str(item.get("status") or "") == "Signed" and fully_signed:
                         raise ValueError("This weekly report is already fully signed.")
                     stamp = {
                         "by": actor,
@@ -6416,31 +6662,44 @@ class PlatformStore:
                     if role == "dept_hse":
                         if item.get("signed"):
                             raise ValueError(
-                                "This weekly report is already signed by Dept HSE."
+                                "This weekly report is already approved by Dept HSE."
                             )
                         item["signed"] = stamp
                     else:
+                        if not item.get("signed"):
+                            raise ValueError(
+                                "Dept HSE must approve this weekly report before Admin review."
+                            )
                         if item.get("admin_signed"):
                             raise ValueError(
-                                "This weekly report is already signed by Admin."
+                                "This weekly report is already confirmed by Admin."
                             )
                         item["admin_signed"] = stamp
                     item["status"] = self._weekly_signature_status(
                         hse_signed=bool(item.get("signed")),
                         admin_signed=bool(item.get("admin_signed")),
+                        scope=item.get("scope"),
                     )
                     self._save_report_packets(packets)
                     return item
                 if kind == "monthly":
-                    if role not in {"dept_hse", "receiver", "project_pm"}:
+                    needs_pm = self._monthly_needs_pm_approval(item.get("scope"))
+                    if role not in {"dept_hse", "admin", "receiver", "project_pm"}:
                         raise ValueError(
-                            "Only Dept HSE or Project PM can sign monthly reports."
+                            "Only Dept HSE, Admin, or Project PM can sign monthly reports."
+                        )
+                    if role in {"receiver", "project_pm"} and not needs_pm:
+                        raise ValueError(
+                            "Project PM approval applies to project monthly reports only."
                         )
                     if str(item.get("status") or "") == "Compiling":
                         raise ValueError(
                             "This monthly report is still compiling and cannot be signed yet."
                         )
-                    if str(item.get("status") or "") == "Signed" and item.get("signed") and item.get("pm_signed"):
+                    fully_signed = bool(item.get("signed")) and bool(
+                        item.get("admin_signed")
+                    ) and (not needs_pm or bool(item.get("pm_signed")))
+                    if str(item.get("status") or "") == "Signed" and fully_signed:
                         raise ValueError("This monthly report is already fully signed.")
                     stamp = {
                         "by": actor,
@@ -6450,18 +6709,30 @@ class PlatformStore:
                     if role == "dept_hse":
                         if item.get("signed"):
                             raise ValueError(
-                                "This monthly report is already signed by Dept HSE."
+                                "This monthly report is already reviewed by Dept HSE."
                             )
                         item["signed"] = stamp
+                    elif role == "admin":
+                        if item.get("admin_signed"):
+                            raise ValueError(
+                                "This monthly report is already reviewed by Admin."
+                            )
+                        item["admin_signed"] = stamp
                     else:
+                        if not item.get("signed") or not item.get("admin_signed"):
+                            raise ValueError(
+                                "Dept HSE and Admin must review this monthly report before PM approval."
+                            )
                         if item.get("pm_signed"):
                             raise ValueError(
-                                "This monthly report is already signed by Project PM."
+                                "This monthly report is already approved by Project PM."
                             )
                         item["pm_signed"] = stamp
                     item["status"] = self._monthly_signature_status(
                         hse_signed=bool(item.get("signed")),
+                        admin_signed=bool(item.get("admin_signed")),
                         pm_signed=bool(item.get("pm_signed")),
+                        scope=item.get("scope"),
                     )
                     item["issued"] = None
                     self._save_report_packets(packets)
@@ -6562,7 +6833,8 @@ class PlatformStore:
     ) -> dict:
         del report_id, actor, recipient, excel_bytes, excel_filename, pdf_bytes, pdf_filename
         raise ValueError(
-            "Issuing monthly reports is disabled. Reports are complete once Dept HSE and Project PM have both signed."
+            "Issuing monthly reports is disabled. Reports are complete once Dept HSE and Admin have reviewed"
+            " and Project PM has approved (project monthlies)."
         )
 
     def _closeout_deadline_pending(self, row: dict) -> bool:

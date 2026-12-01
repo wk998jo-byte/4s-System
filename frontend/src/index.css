@@ -3889,6 +3889,8 @@ html.theme-dark .login-card input:disabled {
 .topbar-v1{position:sticky;top:0;z-index:20;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(8px);border-bottom:1px solid var(--line);display:flex;align-items:center;gap:12px;padding:10px 22px;flex-wrap:wrap}
 .crumb{font-size:12.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .crumb b{color:var(--ink)}
+.crumb-home{color:inherit;text-decoration:none}
+.crumb-home:hover{color:var(--ink);text-decoration:underline}
 .crumb-sub{color:var(--muted)}
 .topbar-v1 .sp{flex:1}
 .search-v1{display:flex;align-items:center;gap:8px;background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:6px 10px;width:260px;max-width:30vw}
