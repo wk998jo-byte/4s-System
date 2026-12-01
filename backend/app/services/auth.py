@@ -200,10 +200,10 @@ def capabilities(role: str) -> dict[str, bool]:
         "view_kpi": admin,
         # Dept HSE signs the HSE slot on weekly + monthly reports.
         "sign_reports": dept_hse,
-        # Weekly co-sign slots: HSE + Admin (both → Signed).
+        # Weekly: HSE approves every pack; Admin confirms All-projects review.
         "sign_weekly_reports": dept_hse or admin,
-        # Monthly signature slots: HSE + Project PM (both → Signed).
-        "sign_monthly_reports": dept_hse or receiver,
+        # Monthly: HSE + Admin review, then Project PM approves.
+        "sign_monthly_reports": dept_hse or admin or receiver,
         "issue_reports": admin,
         "manage_settings": admin,
     }

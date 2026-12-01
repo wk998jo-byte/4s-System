@@ -413,22 +413,57 @@ function sundayWeekParts(day: Date): { year: number; week: number } {
   return { year: value.getFullYear(), week: Math.floor(diffDays / 7) + 1 };
 }
 
-function monthlySignatureStatus(packet?: ReportPacket): string {
-  const hseSigned = Boolean(packet?.signed);
-  const pmSigned = Boolean(packet?.pm_signed);
-  if (hseSigned && pmSigned) return "Signed";
-  if (!hseSigned && !pmSigned) return "Awaiting signatures";
-  if (!hseSigned) return "Awaiting HSE signature";
-  return "Awaiting PM signature";
+function monthlyNeedsPmApproval(scope: string | null | undefined): boolean {
+  const name = (scope || "").trim();
+  return Boolean(name) && name !== "All projects";
 }
 
-function weeklySignatureStatus(packet?: ReportPacket): string {
+function monthlySignatureStatus(packet?: ReportPacket, scope?: string): string {
+  const needsPm = monthlyNeedsPmApproval(scope ?? packet?.scope);
   const hseSigned = Boolean(packet?.signed);
   const adminSigned = Boolean(packet?.admin_signed);
+  const pmSigned = Boolean(packet?.pm_signed);
+  if (needsPm) {
+    if (hseSigned && adminSigned && pmSigned) return "Signed";
+    if (!hseSigned && !adminSigned && !pmSigned) return "Awaiting signatures";
+    if (!hseSigned) return "Awaiting HSE review";
+    if (!adminSigned) return "Awaiting Admin review";
+    return "Awaiting PM approval";
+  }
   if (hseSigned && adminSigned) return "Signed";
   if (!hseSigned && !adminSigned) return "Awaiting signatures";
-  if (!hseSigned) return "Awaiting HSE signature";
-  return "Awaiting Admin signature";
+  if (!hseSigned) return "Awaiting HSE review";
+  return "Awaiting Admin review";
+}
+
+function monthlyIsComplete(packet: ReportPacket | undefined, scope: string): boolean {
+  if (!packet?.signed || !packet.admin_signed) return false;
+  if (!monthlyNeedsPmApproval(scope)) return true;
+  return Boolean(packet.pm_signed);
+}
+
+/** Admin review confirmation is only on the All projects weekly pack. */
+function weeklyNeedsAdminReview(scope: string | null | undefined): boolean {
+  return (scope || "").trim() === "All projects";
+}
+
+function weeklySignatureStatus(packet?: ReportPacket, scope?: string): string {
+  const needsAdmin = weeklyNeedsAdminReview(scope ?? packet?.scope);
+  const hseSigned = Boolean(packet?.signed);
+  const adminSigned = Boolean(packet?.admin_signed);
+  if (needsAdmin) {
+    if (hseSigned && adminSigned) return "Signed";
+    if (!hseSigned && !adminSigned) return "Awaiting signatures";
+    if (!hseSigned) return "Awaiting HSE signature";
+    return "Awaiting Admin signature";
+  }
+  return hseSigned ? "Signed" : "Awaiting HSE signature";
+}
+
+function weeklyIsComplete(packet: ReportPacket | undefined, scope: string): boolean {
+  if (!packet?.signed) return false;
+  if (!weeklyNeedsAdminReview(scope)) return true;
+  return Boolean(packet.admin_signed);
 }
 
 function summarizeScoped(
@@ -446,10 +481,8 @@ function summarizeScoped(
   const compiling = /progress|compil|scheduled/i.test(packetStatus);
   const noSource = packetStatus === "No source data";
   const issued = Boolean(packet?.issued);
-  const monthlyComplete =
-    Boolean(packet?.signed) && Boolean(packet?.pm_signed);
-  const weeklyComplete =
-    Boolean(packet?.signed) && Boolean(packet?.admin_signed);
+  const monthlyComplete = monthlyIsComplete(packet, scope);
+  const weeklyComplete = weeklyIsComplete(packet, scope);
   const signed =
     kind === "monthly"
       ? monthlyComplete
@@ -461,11 +494,11 @@ function summarizeScoped(
     noSource ? "No source data" : issued ? "Issued" : packetStatus === "Scheduled" ? "Scheduled" : kind === "monthly"
       ? compiling
         ? "Compiling"
-        : monthlySignatureStatus(packet)
+        : monthlySignatureStatus(packet, scope)
       : kind === "weekly"
         ? compiling
           ? "Compiling"
-          : weeklySignatureStatus(packet)
+          : weeklySignatureStatus(packet, scope)
       : compiling
         ? "Compiling"
         : packet?.status || "Generated";
@@ -845,6 +878,7 @@ function ReportViewer({
     return () => URL.revokeObjectURL(url);
   }, [sigFile]);
 
+  const weeklyNeedsAdmin = weeklyNeedsAdminReview(report.scope);
   const weeklyAwaiting =
     report.kind === "weekly" && /awaiting/i.test(report.status);
   const canSignWeeklyHse =
@@ -855,10 +889,13 @@ function ReportViewer({
     Boolean(user.capabilities.sign_reports || user.capabilities.sign_weekly_reports);
   const canSignWeeklyAdmin =
     signMode &&
+    weeklyNeedsAdmin &&
     weeklyAwaiting &&
+    Boolean(report.packet?.signed) &&
     !report.packet?.admin_signed &&
     user?.role === "admin" &&
     Boolean(user.capabilities.sign_weekly_reports);
+  const monthlyNeedsPm = monthlyNeedsPmApproval(report.scope);
   const monthlyAwaiting =
     report.kind === "monthly" && /awaiting/i.test(report.status);
   const canSignMonthlyHse =
@@ -866,10 +903,19 @@ function ReportViewer({
     monthlyAwaiting &&
     !report.packet?.signed &&
     user?.role === "dept_hse" &&
-    Boolean(user.capabilities.sign_reports);
-  const canSignMonthlyPm =
+    Boolean(user.capabilities.sign_reports || user.capabilities.sign_monthly_reports);
+  const canSignMonthlyAdmin =
     signMode &&
     monthlyAwaiting &&
+    !report.packet?.admin_signed &&
+    user?.role === "admin" &&
+    Boolean(user.capabilities.sign_monthly_reports);
+  const canSignMonthlyPm =
+    signMode &&
+    monthlyNeedsPm &&
+    monthlyAwaiting &&
+    Boolean(report.packet?.signed) &&
+    Boolean(report.packet?.admin_signed) &&
     !report.packet?.pm_signed &&
     (user?.role === "receiver" || user?.role === "project_pm") &&
     Boolean(user.capabilities.sign_monthly_reports);
@@ -877,6 +923,7 @@ function ReportViewer({
     canSignWeeklyHse ||
     canSignWeeklyAdmin ||
     canSignMonthlyHse ||
+    canSignMonthlyAdmin ||
     canSignMonthlyPm;
 
   async function submitSignature() {
@@ -917,11 +964,15 @@ function ReportViewer({
     report.periodEndIso,
   );
   const generatedAt = formatGeneratedAt();
-  const distribution =
+      const distribution =
     report.kind === "monthly"
-      ? `[PM name], ${report.scope} Project`
+      ? monthlyNeedsPm
+        ? "Dept HSE · Admin · Project PM"
+        : "Dept HSE · Admin"
       : report.kind === "weekly"
-        ? "Dept HSE · Admin"
+        ? weeklyNeedsAdmin
+          ? "Dept HSE · Admin"
+          : "Dept HSE"
         : "SCC Supervisor";
   const subtitlePeriod =
     report.kind === "monthly" ? report.periodLabel : formatDay(report.periodIso);
@@ -958,9 +1009,21 @@ function ReportViewer({
   const hseReviewerName = report.packet?.signed?.by || "Dept HSE";
   const adminReviewerName = report.packet?.admin_signed?.by || "Admin";
   const pmReviewerName = report.packet?.pm_signed?.by || "Project PM";
-  const hseReviewerStatus = hseSigned ? "Signed" : "Awaiting Dept HSE signature";
-  const adminReviewerStatus = adminSigned ? "Signed" : "Awaiting Admin signature";
-  const pmReviewerStatus = pmSigned ? "Signed" : "Awaiting Project PM signature";
+  const hseReviewerStatus = hseSigned
+    ? report.kind === "monthly"
+      ? "Reviewed"
+      : "Approved"
+    : report.kind === "monthly"
+      ? "Awaiting Dept HSE review"
+      : "Awaiting Dept HSE approval";
+  const adminReviewerStatus = adminSigned
+    ? report.kind === "monthly"
+      ? "Reviewed"
+      : "Review confirmed"
+    : report.kind === "monthly"
+      ? "Awaiting Admin review"
+      : "Awaiting Admin confirmation";
+  const pmReviewerStatus = pmSigned ? "Approved" : "Awaiting Project PM approval";
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -1062,7 +1125,11 @@ function ReportViewer({
                                 <small>System compiled</small>
                               </div>
                             </td>
-                            <th>Review By — HSE Dept.</th>
+                            <th>
+                              {report.kind === "monthly"
+                                ? "Reviewed by — HSE Dept."
+                                : "Approved by — HSE Dept."}
+                            </th>
                             <td>
                               <div className="report-cover-sig-slot">
                                 {hseSigned && weeklySignedImageUrl ? (
@@ -1078,24 +1145,7 @@ function ReportViewer({
                             </td>
                             {report.kind === "monthly" ? (
                               <>
-                                <th>Review By — Project PM</th>
-                                <td>
-                                  <div className="report-cover-sig-slot">
-                                    {pmSigned && pmSignedImageUrl ? (
-                                      <SecureMediaImg
-                                        className="report-signature-img"
-                                        src={pmSignedImageUrl}
-                                        alt="Project PM signature"
-                                      />
-                                    ) : null}
-                                    <span>{pmReviewerName}</span>
-                                    <small>{pmReviewerStatus}</small>
-                                  </div>
-                                </td>
-                              </>
-                            ) : (
-                              <>
-                                <th>Review By — Admin</th>
+                                <th>Reviewed by — Admin</th>
                                 <td>
                                   <div className="report-cover-sig-slot">
                                     {adminSigned && adminSignedImageUrl ? (
@@ -1110,9 +1160,50 @@ function ReportViewer({
                                   </div>
                                 </td>
                               </>
+                            ) : weeklyNeedsAdmin ? (
+                              <>
+                                <th>Confirmed by — Admin</th>
+                                <td>
+                                  <div className="report-cover-sig-slot">
+                                    {adminSigned && adminSignedImageUrl ? (
+                                      <SecureMediaImg
+                                        className="report-signature-img"
+                                        src={adminSignedImageUrl}
+                                        alt="Admin signature"
+                                      />
+                                    ) : null}
+                                    <span>{adminReviewerName}</span>
+                                    <small>{adminReviewerStatus}</small>
+                                  </div>
+                                </td>
+                              </>
+                            ) : (
+                              <>
+                                <th colSpan={1}> </th>
+                                <td colSpan={1}> </td>
+                              </>
                             )}
                           </tr>
-                        ) : (
+                        ) : null}
+                        {report.kind === "monthly" && monthlyNeedsPm ? (
+                          <tr>
+                            <th>Approved by — Project PM</th>
+                            <td colSpan={5}>
+                              <div className="report-cover-sig-slot">
+                                {pmSigned && pmSignedImageUrl ? (
+                                  <SecureMediaImg
+                                    className="report-signature-img"
+                                    src={pmSignedImageUrl}
+                                    alt="Project PM signature"
+                                  />
+                                ) : null}
+                                <span>{pmReviewerName}</span>
+                                <small>{pmReviewerStatus}</small>
+                              </div>
+                            </td>
+                          </tr>
+                        ) : null}
+                        {report.kind === "monthly" || report.kind === "weekly" ? null : (
                           <tr>
                             <th colSpan={2}>Prepared by</th>
                             <td colSpan={2}>
@@ -1560,7 +1651,23 @@ function ReportViewer({
                 disabled={!sigFile || signing}
                 onClick={() => void submitSignature()}
               >
-                {signing ? "Signing…" : "Sign report"}
+                {signing
+                  ? canSignMonthlyPm || canSignWeeklyHse
+                    ? "Approving…"
+                    : canSignMonthlyHse ||
+                        canSignMonthlyAdmin ||
+                        canSignWeeklyAdmin
+                      ? "Reviewing…"
+                      : "Signing…"
+                  : canSignMonthlyPm
+                    ? "Approve report"
+                    : canSignMonthlyHse || canSignMonthlyAdmin
+                      ? "Mark reviewed"
+                      : canSignWeeklyAdmin
+                        ? "Confirm review"
+                        : canSignWeeklyHse
+                          ? "Approve report"
+                          : "Sign report"}
               </button>
             </div>
           </div>
@@ -1762,8 +1869,9 @@ export function ReportsScreen({
             SCC <em>REPORTS</em>
           </h1>
           <p>
-            Auto-generated daily, weekly and monthly <i>•</i> Weekly signed by Dept
-            HSE &amp; Admin <i>•</i> Monthly signed by Dept HSE &amp; Project PM
+            Auto-generated daily, weekly and monthly <i>•</i> Weekly approved by
+            Dept HSE <i>•</i> All-projects weekly confirmed by Admin <i>•</i>{" "}
+            Monthly reviewed by HSE &amp; Admin, approved by Project PM
           </p>
         </div>
       </section>
@@ -1786,16 +1894,17 @@ export function ReportsScreen({
         <article className="v1-kpi">
           <div className="t">Sign-off</div>
           <div className="v" style={{ fontSize: 18 }}>
-            Dept HSE &amp; Admin sign weekly
+            HSE approves weekly · Admin confirms All-projects
           </div>
           <div className="s">
-            {awaitingSign} weekly report{awaitingSign === 1 ? "" : "s"} awaiting signature
+            {awaitingSign} weekly report{awaitingSign === 1 ? "" : "s"} awaiting
+            signature
           </div>
         </article>
         <article className="v1-kpi">
           <div className="t">Monthly · day {schedule.monthlyDay}</div>
           <div className="v" style={{ fontSize: 18 }}>
-            Dept HSE &amp; Project PM sign
+            HSE &amp; Admin review · PM approves
           </div>
           <div className="s">
             {monthlyAwaiting} awaiting · {monthlySigned} signed
@@ -1891,11 +2000,16 @@ export function ReportsScreen({
                           </small>
                         ) : null}
                         {row.kind === "monthly" &&
-                        (row.packet?.signed?.at || row.packet?.pm_signed?.at) ? (
+                        (row.packet?.signed?.at ||
+                          row.packet?.admin_signed?.at ||
+                          row.packet?.pm_signed?.at) ? (
                           <small className="report-signed-at muted">
                             {[
                               row.packet?.signed?.at
                                 ? `HSE ${formatDay(row.packet.signed.at)}`
+                                : null,
+                              row.packet?.admin_signed?.at
+                                ? `Admin ${formatDay(row.packet.admin_signed.at)}`
                                 : null,
                               row.packet?.pm_signed?.at
                                 ? `PM ${formatDay(row.packet.pm_signed.at)}`
@@ -1925,64 +2039,87 @@ export function ReportsScreen({
                           <button
                             type="button"
                             className="btn sm primary"
-                            title="Open report to upload signature and sign as Dept HSE"
+                            title="Open weekly report to approve as Dept HSE"
                             onClick={() => {
                               setSigningReportId(row.id);
                               setViewing(row);
                             }}
                           >
-                            Sign
+                            Approve
                           </button>
                         ) : null}
                         {row.kind === "weekly" &&
+                        weeklyNeedsAdminReview(row.scope) &&
                         row.statusTone === "awaiting" &&
+                        Boolean(row.packet?.signed) &&
                         !row.packet?.admin_signed &&
                         user?.role === "admin" &&
                         user.capabilities.sign_weekly_reports ? (
                           <button
                             type="button"
                             className="btn sm primary"
-                            title="Open report to upload signature and sign as Admin"
+                            title="Open All-projects weekly report to confirm Admin review"
                             onClick={() => {
                               setSigningReportId(row.id);
                               setViewing(row);
                             }}
                           >
-                            Sign
+                            Confirm
                           </button>
                         ) : null}
                         {row.kind === "monthly" &&
                         row.statusTone === "awaiting" &&
                         !row.packet?.signed &&
                         user?.role === "dept_hse" &&
-                        user.capabilities.sign_reports ? (
+                        (user.capabilities.sign_reports ||
+                          user.capabilities.sign_monthly_reports) ? (
                           <button
                             type="button"
                             className="btn sm primary"
-                            title="Open report to upload signature and sign as Dept HSE"
+                            title="Open monthly report to mark reviewed as Dept HSE"
                             onClick={() => {
                               setSigningReportId(row.id);
                               setViewing(row);
                             }}
                           >
-                            Sign
+                            Review
                           </button>
                         ) : null}
                         {row.kind === "monthly" &&
                         row.statusTone === "awaiting" &&
+                        !row.packet?.admin_signed &&
+                        user?.role === "admin" &&
+                        user.capabilities.sign_monthly_reports ? (
+                          <button
+                            type="button"
+                            className="btn sm primary"
+                            title="Open monthly report to mark reviewed as Admin"
+                            onClick={() => {
+                              setSigningReportId(row.id);
+                              setViewing(row);
+                            }}
+                          >
+                            Review
+                          </button>
+                        ) : null}
+                        {row.kind === "monthly" &&
+                        monthlyNeedsPmApproval(row.scope) &&
+                        row.statusTone === "awaiting" &&
+                        Boolean(row.packet?.signed) &&
+                        Boolean(row.packet?.admin_signed) &&
                         !row.packet?.pm_signed &&
                         (user?.role === "receiver" || user?.role === "project_pm") &&
                         user.capabilities.sign_monthly_reports ? (
                           <button
                             type="button"
                             className="btn sm primary"
-                            title="Open report to upload signature and sign as Project PM"
+                            title="Open monthly report to approve as Project PM"
                             onClick={() => {
                               setSigningReportId(row.id);
                               setViewing(row);
                             }}
                           >
-                            Sign
+                            Approve
                           </button>
                         ) : null}
                       </div>

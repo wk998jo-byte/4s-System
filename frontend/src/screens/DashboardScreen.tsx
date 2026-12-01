@@ -13,10 +13,12 @@ import {
   fetchHwRegister,
   fetchOverview,
   fetchOverdueNotifications,
+  openNotificationsPanel,
   type CaseSummary,
   type DashboardOverview,
   type HwPayload,
   type HwRegisterItem,
+  type OverdueNotificationItem,
 } from "../api/scc";
 import { errorMessage } from "../lib/errors";
 import { href, type DashTab } from "../lib/routing";
@@ -1692,10 +1694,7 @@ function NeedsAttention({
             n: odAll,
             text: `records are overdue for close-out (${odHigh} High risk)`,
             action: "Open",
-            go: () =>
-              document
-                .querySelector<HTMLButtonElement>('[aria-label="Notifications"]')
-                ?.click(),
+            go: () => openNotificationsPanel("over"),
           },
           {
             ic: "car",
@@ -1771,8 +1770,8 @@ export function DashboardScreen({
   const [hwRegister, setHwRegister] = useState<HwRegisterItem[]>([]);
   const [cases, setCases] = useState<CaseSummary[]>([]);
   const [overdue, setOverdue] = useState<{
-    items: Array<Record<string, unknown>>;
-    counts: { all: number };
+    items: OverdueNotificationItem[];
+    counts: { all: number; esc: number; over: number; soon: number; report?: number };
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -1808,7 +1807,7 @@ export function DashboardScreen({
         }),
         fetchCases(),
         fetchOverdueNotifications().catch(() => ({
-          items: [] as Array<Record<string, unknown>>,
+          items: [] as OverdueNotificationItem[],
           counts: { all: 0, esc: 0, over: 0, soon: 0 },
         })),
         fetchHw(),
@@ -2087,13 +2086,18 @@ export function DashboardScreen({
   const openConfirm = viewScoped.filter(
     (r) => (r.record_type === "dashcam" || r.record_type === "speed") && r.status === "open",
   ).length;
-  const underReview = viewScoped.filter((r) => r.status === "under_process").length;
+  // ITQAN imports are managed on the ITQAN page, not Review & Records.
+  const underReview = viewScoped.filter(
+    (r) => r.status === "under_process" && r.record_type !== "itqan",
+  ).length;
   const sosOpen = viewScoped.filter((r) => r.record_type === "sos" && r.status === "open").length;
-  const odAll = overdue?.counts.all ?? 0;
-  const odHigh = (overdue?.items || []).filter((x) =>
-    String(x.risk_level || "")
-      .toLowerCase()
-      .includes("high"),
+  const odAll = overdue?.counts.over ?? 0;
+  const odHigh = (overdue?.items || []).filter(
+    (x) =>
+      x.state === "over" &&
+      String(x.risk_level || "")
+        .toLowerCase()
+        .includes("high"),
   ).length;
 
   const sumTypes = useMemo(
@@ -2917,11 +2921,7 @@ export function DashboardScreen({
               <button
                 className="btn sm"
                 type="button"
-                onClick={() =>
-                  document
-                    .querySelector<HTMLButtonElement>('[aria-label="Notifications"]')
-                    ?.click()
-                }
+                onClick={() => openNotificationsPanel("over")}
               >
                 <Icon name="bell" /> Open notifications
               </button>
