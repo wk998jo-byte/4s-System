@@ -1079,10 +1079,19 @@ export function RecordReviewDetail({
             <label>
               Vehicle Speed (km/h)
               <input
-                type="number"
+                type="text"
+                inputMode="decimal"
+                className="input-type-only"
+                autoComplete="off"
                 value={f.vehicle_speed_kmh ?? ""}
                 onChange={(event) =>
-                  setDraft(setDraftField(draft, "vehicle_speed_kmh", event.target.value))
+                  setDraft(
+                    setDraftField(
+                      draft,
+                      "vehicle_speed_kmh",
+                      event.target.value.replace(/[^\d.]/g, ""),
+                    ),
+                  )
                 }
               />
             </label>

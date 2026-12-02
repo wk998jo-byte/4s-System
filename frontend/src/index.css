@@ -1489,6 +1489,17 @@ html.theme-dark body {
   white-space: nowrap;
 }
 
+/* Speed vehicle field: type/paste only — no spinner or wheel stepping. */
+.input-type-only::-webkit-outer-spin-button,
+.input-type-only::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.input-type-only[type="number"] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
 .closeout-actions {
   display: flex;
   justify-content: flex-end;
