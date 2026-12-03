@@ -1728,12 +1728,17 @@ function SpeedNewDrawer({
                     </span>
                     <span className="unit-input">
                       <input
-                        type="number"
-                        min={0}
+                        type="text"
+                        inputMode="decimal"
+                        className="input-type-only"
                         required
+                        autoComplete="off"
                         value={form.vehicle_speed_kmh}
                         onChange={(e) =>
-                          setForm({ ...form, vehicle_speed_kmh: e.target.value })
+                          setForm({
+                            ...form,
+                            vehicle_speed_kmh: e.target.value.replace(/[^\d.]/g, ""),
+                          })
                         }
                       />
                       <span className="unit">km/h</span>
