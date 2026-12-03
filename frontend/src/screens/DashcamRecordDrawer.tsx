@@ -238,7 +238,8 @@ export function DashcamRecordDrawer({
   async function onConfirm(event: FormEvent) {
     event.preventDefault();
     if (!row || busy) return;
-    if (itqan === "Yes" && !proofFile) {
+    const priorProof = field(row, "itqan_upload_proof");
+    if (itqan === "Yes" && !proofFile && !priorProof) {
       setError("ITQAN upload proof is required.");
       return;
     }
@@ -254,7 +255,8 @@ export function DashcamRecordDrawer({
       setRow(
         await confirmDriver("dashcam", row.id, {
           upload_to_itqan: itqan === "Yes",
-          itqan_proof: uploaded?.url ?? null,
+          itqan_proof:
+            itqan === "Yes" ? uploaded?.url || priorProof || null : null,
           itqan_skip_reason: itqan === "No" ? itqanSkipReason : null,
           uploaded_by: actorName,
         }),
@@ -482,13 +484,20 @@ export function DashcamRecordDrawer({
                     ) : canConfirm ? (
                       <>
                         <h3>Confirm Driver &amp; Submit</h3>
+                        {field(row, "reject_reason") ? (
+                          <div className="note red" style={{ margin: "0 0 8px" }}>
+                            <b>Returned by {field(row, "rejected_by") || "Admin"}:</b>{" "}
+                            {field(row, "reject_reason")}
+                          </div>
+                        ) : null}
                         <p className="muted" style={{ fontSize: 12.5, margin: "0 0 8px" }}>
-                          Verify the driver
-                          {itqan === "Yes"
-                            ? " and attach ITQAN upload proof"
-                            : " (ITQAN upload skipped)"}
-                          . Status moves to Under Review. Submitted by{" "}
-                          {actorName || "signed-in user"}.
+                          {field(row, "reject_reason")
+                            ? `Previous close-out is loaded and fully editable. Submitted by ${actorName || "signed-in user"}.`
+                            : `Verify the driver${
+                                itqan === "Yes"
+                                  ? " and attach ITQAN upload proof"
+                                  : " (ITQAN upload skipped)"
+                              }. Status moves to Under Review. Submitted by ${actorName || "signed-in user"}.`}
                         </p>
                         <form className="closeout-form" onSubmit={(e) => void onConfirm(e)}>
                           {integ.itqanAsk ? (
@@ -538,9 +547,31 @@ export function DashcamRecordDrawer({
                                 <strong>Drop a picture here or browse</strong>
                                 <span>
                                   {proofFile?.name ||
-                                    "Screenshot that shows the violation uploaded to ITQAN"}
+                                    (field(row, "itqan_upload_proof")
+                                      ? "Keeping previous ITQAN proof — choose a file to replace"
+                                      : "Screenshot that shows the violation uploaded to ITQAN")}
                                 </span>
                               </span>
+                              {!proofFile && field(row, "itqan_upload_proof") ? (
+                                <span
+                                  className="field-note"
+                                  style={{ display: "block", marginTop: 6 }}
+                                >
+                                  <SecureMediaImg
+                                    src={
+                                      resolveMediaUrl(field(row, "itqan_upload_proof")) ||
+                                      snapUri(row)
+                                    }
+                                    alt="Previous ITQAN proof"
+                                    style={{
+                                      maxWidth: "100%",
+                                      maxHeight: 120,
+                                      borderRadius: 6,
+                                      objectFit: "cover",
+                                    }}
+                                  />
+                                </span>
+                              ) : null}
                             </label>
                           ) : (
                             <label className="fld-ctl">
@@ -563,7 +594,9 @@ export function DashcamRecordDrawer({
                             className="btn primary"
                             disabled={
                               busy ||
-                              (itqan === "Yes" ? !proofFile : !itqanSkipReason.trim())
+                              (itqan === "Yes"
+                                ? !(proofFile || field(row, "itqan_upload_proof"))
+                                : !itqanSkipReason.trim())
                             }
                           >
                             <Icon name="check" size={14} />{" "}

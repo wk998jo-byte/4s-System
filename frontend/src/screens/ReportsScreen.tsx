@@ -341,7 +341,8 @@ function normalizeDailyAt(value: unknown): string {
 function scheduleFromSettings(settings?: Record<string, unknown> | null) {
   return {
     dailyAt: normalizeDailyAt(settings?.dailyAt),
-    weeklyDay: String(settings?.weeklyDay ?? "Saturday").trim() || "Saturday",
+    weeklyDay: String(settings?.weeklyDay ?? "Sunday").trim() || "Sunday",
+    weeklyAt: normalizeDailyAt(settings?.weeklyAt ?? "09:00"),
     monthlyDay: Math.min(10, Math.max(1, Number(settings?.monthlyDay ?? 1) || 1)),
   };
 }
@@ -1885,11 +1886,15 @@ export function ReportsScreen({
           <div className="s">One pack per project + All projects · same day</div>
         </article>
         <article className="v1-kpi">
-          <div className="t">Weekly · {schedule.weeklyDay}</div>
+          <div className="t">
+            Weekly · {schedule.weeklyDay} {schedule.weeklyAt}
+          </div>
           <div className="v" style={{ fontSize: 18 }}>
             Weekly log compiled per project + All
           </div>
-          <div className="s">Daily logs + weekly weather log · Sunday to Saturday</div>
+          <div className="s">
+            Data Sunday–Saturday · compiles after week end
+          </div>
         </article>
         <article className="v1-kpi">
           <div className="t">Sign-off</div>

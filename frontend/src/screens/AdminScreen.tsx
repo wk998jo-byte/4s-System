@@ -562,18 +562,20 @@ export function AdminScreen() {
     );
   }
 
+  function normalizeScheduleTime(raw: unknown, fallback: string): string {
+    const text = String(raw ?? fallback).trim();
+    const match = /^(\d{1,2}):(\d{2})(?::\d{2})?$/.exec(text);
+    if (!match) return fallback;
+    const h = Math.min(23, Math.max(0, Number(match[1])));
+    const m = Math.min(59, Math.max(0, Number(match[2])));
+    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+  }
+
   async function saveSchedule() {
-    const rawTime = String(settings.dailyAt ?? "23:59").trim();
-    const timeMatch = /^(\d{1,2}):(\d{2})(?::\d{2})?$/.exec(rawTime);
-    const h = timeMatch
-      ? Math.min(23, Math.max(0, Number(timeMatch[1])))
-      : 23;
-    const m = timeMatch
-      ? Math.min(59, Math.max(0, Number(timeMatch[2])))
-      : 59;
-    const dailyAt = `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+    const dailyAt = normalizeScheduleTime(settings.dailyAt, "23:59");
+    const weeklyAt = normalizeScheduleTime(settings.weeklyAt, "09:00");
     const weeklyDay =
-      String(settings.weeklyDay ?? "Saturday").trim() || "Saturday";
+      String(settings.weeklyDay ?? "Sunday").trim() || "Sunday";
     const monthlyDay = Math.min(
       10,
       Math.max(1, Number(settings.monthlyDay ?? 1) || 1),
@@ -599,6 +601,7 @@ export function AdminScreen() {
         ...settings,
         dailyAt,
         weeklyDay,
+        weeklyAt,
         monthlyDay,
         reportTestEmail,
         reportHseEmail,
@@ -607,7 +610,7 @@ export function AdminScreen() {
         reportAdminName,
         reportDistribution,
       },
-      `Report schedule saved · daily at ${dailyAt}`,
+      `Report schedule saved · weekly ${weeklyDay} ${weeklyAt}`,
     );
   }
 
@@ -1472,18 +1475,42 @@ export function AdminScreen() {
               <label className="fld">
                 Weekly report compiled on
                 <select
-                  value={String(settings.weeklyDay ?? "Saturday")}
+                  value={String(settings.weeklyDay ?? "Sunday")}
                   onChange={(event) =>
                     setSettings({ ...settings, weeklyDay: event.target.value })
                   }
                 >
-                  {["Saturday", "Sunday", "Thursday"].map((d) => (
+                  {["Saturday", "Sunday", "Monday", "Thursday"].map((d) => (
                     <option key={d} value={d}>
                       {d}
                     </option>
                   ))}
                 </select>
-                <span className="hint">Weeks run Sunday to Saturday</span>
+                <span className="hint">
+                  After the Sunday–Saturday week ends (Sunday = next morning)
+                </span>
+              </label>
+              <label className="fld">
+                Weekly report generated at
+                <input
+                  type="time"
+                  step={60}
+                  value={(() => {
+                    const raw = String(settings.weeklyAt ?? "09:00").trim();
+                    const match = /^(\d{1,2}):(\d{2})/.exec(raw);
+                    if (!match) return "09:00";
+                    return `${String(Math.min(23, Number(match[1]))).padStart(2, "0")}:${String(Math.min(59, Number(match[2]))).padStart(2, "0")}`;
+                  })()}
+                  onChange={(event) =>
+                    setSettings({
+                      ...settings,
+                      weeklyAt: event.target.value.slice(0, 5) || "09:00",
+                    })
+                  }
+                />
+                <span className="hint">
+                  Saudi time on the compile day · data still Sunday–Saturday only
+                </span>
               </label>
               <label className="fld">
                 Test email override

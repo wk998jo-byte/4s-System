@@ -71,6 +71,67 @@ def test_speed_generates_alert_summary() -> None:
     assert row["fields"]["exceedance_kmh"] == 18
 
 
+def test_open_case_attachment_can_be_replaced_only_while_open() -> None:
+    from datetime import date, time
+    from types import SimpleNamespace
+
+    from app.schemas.scc import AiCameraCloseOut, AiCameraCreate
+
+    store = PlatformStore()
+    project = store.catalog.get("project")[0]["id"]
+    row = store.create_ai_camera(
+        AiCameraCreate(
+            project_id=project,
+            location="Yard",
+            occurred_on=date.today(),
+            occurred_time=time(10, 0),
+            alert_summary="Hard hat",
+            alert_type_id=store.catalog.get("alert_type")[0]["id"],
+            category_id=store.catalog.get("ai_camera_category")[0]["id"],
+            risk_level_id=store.catalog.get("risk_level")[0]["id"],
+            detection_method_id=store.catalog.get("detection_method")[0]["id"],
+            reported_by="Rose",
+            observation_picture="/uploads/old-obs.png",
+        )
+    )
+    assert row["status"] == "open"
+    ns = SimpleNamespace(
+        project=None,
+        department=None,
+        title=None,
+        occurred_on=None,
+        risk_level=None,
+        fields={"observation_picture": "/uploads/new-obs.png"},
+    )
+    updated = store.update_case_admin(row["id"], ns)
+    assert updated is not None
+    assert updated["fields"]["observation_picture"] == "/uploads/new-obs.png"
+
+    store.close_out_ai_camera(
+        row["id"],
+        AiCameraCloseOut(
+            hseo_name_badge="Ali / 12",
+            close_out_action="Corrected",
+            close_out_picture="/uploads/close.png",
+        ),
+    )
+    try:
+        store.update_case_admin(
+            row["id"],
+            SimpleNamespace(
+                project=None,
+                department=None,
+                title=None,
+                occurred_on=None,
+                risk_level=None,
+                fields={"observation_picture": "/uploads/blocked.png"},
+            ),
+        )
+        raise AssertionError("expected attachment edit to reject non-open records")
+    except ValueError as exc:
+        assert "Open" in str(exc)
+
+
 def test_speed_edit_recalculates_exceedance_and_summary() -> None:
     from datetime import date, time
     from types import SimpleNamespace
