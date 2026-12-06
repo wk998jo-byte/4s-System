@@ -29,6 +29,7 @@ import {
   fetchPlatformSettings,
   notifyCasesChanged,
   savePlatformSettings,
+  resolveMediaUrl,
   updateCase,
   updateListItem,
   updateUser,
@@ -40,6 +41,7 @@ import {
 } from "../api/scc";
 import { notifyListsChanged } from "../api/lists";
 import { useAuth } from "../auth/AuthContext";
+import { SecureMediaImg } from "../components/SecureMediaImg";
 import { errorMessage } from "../lib/errors";
 import { href } from "../lib/routing";
 import { useProjectAccess } from "../lib/useProjectAccess";
@@ -660,6 +662,21 @@ function setDraftField(
   return { ...draft, fields: { ...draft.fields, [key]: value } };
 }
 
+function openCaseAttachment(
+  detail: CaseDetail,
+): { key: string; label: string } | null {
+  if (detail.record_type === "ai_camera") {
+    return { key: "observation_picture", label: "Observation picture" };
+  }
+  if (detail.record_type === "dashcam") {
+    return { key: "violation_picture", label: "Violation picture" };
+  }
+  if (detail.record_type === "speed") {
+    return { key: "fms_evidence", label: "FMS evidence" };
+  }
+  return null;
+}
+
 export function RecordReviewDetail({
   detail,
   editing = false,
@@ -675,12 +692,18 @@ export function RecordReviewDetail({
   const departments = useList("department");
   const riskLevels = useList("risk_level");
   const [draft, setDraft] = useState(() => buildEditDraft(detail));
+  const [attachmentFile, setAttachmentFile] = useState<File | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const attachment = openCaseAttachment(detail);
+  const currentAttachmentUrl = attachment
+    ? resolveMediaUrl(strField(detail.fields ?? {}, attachment.key))
+    : null;
 
   useEffect(() => {
     if (editing) {
       setDraft(buildEditDraft(detail));
+      setAttachmentFile(null);
       setError(null);
     }
   }, [editing, detail]);
@@ -698,6 +721,10 @@ export function RecordReviewDetail({
       if (detail.record_type === "sos") {
         fields.sos_created_at = datetimeLocalToIso(String(fields.sos_created_at || ""));
         fields.seen_at = datetimeLocalToIso(String(fields.seen_at || ""));
+      }
+      if (attachment && attachmentFile) {
+        const uploaded = await uploadImage(attachmentFile);
+        fields[attachment.key] = uploaded.url;
       }
       const body: Parameters<typeof updateCase>[1] = {
         fields,
@@ -718,6 +745,7 @@ export function RecordReviewDetail({
         body.risk_level = draft.risk_level.trim() || null;
       }
       const updated = await updateCase(detail.id, body);
+      setAttachmentFile(null);
       onSaved(asCaseDetail(updated));
     } catch (err) {
       setError(errorMessage(err));
@@ -1202,6 +1230,50 @@ export function RecordReviewDetail({
             }
           />
         </label>
+      ) : null}
+
+      {attachment && detail.status === "open" ? (
+        <div className="record-edit-wide">
+          <span className="field-label lbl">{attachment.label}</span>
+          {currentAttachmentUrl ? (
+            <SecureMediaImg
+              src={currentAttachmentUrl}
+              alt={attachment.label}
+              style={{
+                display: "block",
+                maxWidth: "100%",
+                maxHeight: 160,
+                margin: "8px 0",
+                borderRadius: 6,
+                objectFit: "cover",
+              }}
+            />
+          ) : (
+            <p className="muted" style={{ margin: "6px 0" }}>
+              No attachment on file yet.
+            </p>
+          )}
+          <span className="dropzone">
+            <input
+              type="file"
+              accept="image/*"
+              onChange={(event) =>
+                setAttachmentFile(event.target.files?.[0] ?? null)
+              }
+            />
+            <strong>Drop a picture here or browse</strong>
+            <span>
+              {attachmentFile?.name ||
+                (currentAttachmentUrl
+                  ? "Choose a file to replace the current attachment"
+                  : "Image attachment")}
+            </span>
+          </span>
+          <span className="field-note">
+            Attachments can be replaced only while the record is Open. Leave empty to keep
+            the current file.
+          </span>
+        </div>
       ) : null}
 
       <div className="record-edit-actions">
@@ -3661,18 +3733,33 @@ export function LegacyAdminScreen() {
               <label>
                 Weekly compile day
                 <select
-                  value={String(settingsDraft.weeklyDay ?? "Saturday")}
+                  value={String(settingsDraft.weeklyDay ?? "Sunday")}
                   onChange={(event) =>
                     setSettingsDraft({ ...settingsDraft, weeklyDay: event.target.value })
                   }
                 >
-                  {["Saturday", "Sunday", "Thursday"].map((day) => (
+                  {["Saturday", "Sunday", "Monday", "Thursday"].map((day) => (
                     <option key={day} value={day}>
                       {day}
                     </option>
                   ))}
                 </select>
               </label>
+              <label>
+                Weekly compile time
+                <input
+                  type="time"
+                  value={String(settingsDraft.weeklyAt ?? "09:00")}
+                  onChange={(event) =>
+                    setSettingsDraft({ ...settingsDraft, weeklyAt: event.target.value })
+                  }
+                />
+              </label>
+              <p className="muted">
+                Weekly data stays Sunday–Saturday. Compile day/time are after that
+                Saturday (e.g. Sunday 09:00) so Saturday-night records can close
+                without pulling Sunday into the pack.
+              </p>
               <label>
                 Monthly issue day
                 <input

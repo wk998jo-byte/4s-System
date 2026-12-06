@@ -2657,6 +2657,7 @@ class PlatformStore:
             "alert_type",
             "category",
             "detection_method",
+            "observation_picture",
         },
         "dashcam": {
             "violation_type",
@@ -2669,6 +2670,7 @@ class PlatformStore:
             "alert_summary",
             "iqama_number",
             "rental_driver",
+            "violation_picture",
         },
         "speed": {
             "speed_violation_type",
@@ -2683,6 +2685,7 @@ class PlatformStore:
             "vehicle_speed_kmh",
             "iqama_number",
             "rental_driver",
+            "fms_evidence",
         },
         "sos": {
             "worker_name_badge",
@@ -2703,6 +2706,15 @@ class PlatformStore:
         },
     }
 
+    # Original evidence attachments — only replaceable while the case is Open.
+    _OPEN_ONLY_ATTACHMENT_FIELDS: frozenset[str] = frozenset(
+        {
+            "observation_picture",
+            "violation_picture",
+            "fms_evidence",
+        }
+    )
+
     def update_case_admin(self, case_id: str, payload) -> dict | None:
         with self._lock, self._sessions() as session:
             row = session.get(CaseRow, case_id)
@@ -2711,6 +2723,12 @@ class PlatformStore:
             allowed = self._ADMIN_EDITABLE_FIELDS.get(row.record_type, set())
             fields = dict(row.fields or {})
             incoming = dict(payload.fields or {})
+            if row.status != "open" and any(
+                key in self._OPEN_ONLY_ATTACHMENT_FIELDS for key in incoming
+            ):
+                raise ValueError(
+                    "Attachments can only be changed while the record is Open."
+                )
             for key, value in incoming.items():
                 if key not in allowed:
                     continue
@@ -3682,24 +3700,25 @@ class PlatformStore:
     def ensure_auto_weather_weekly_logs(self) -> list[dict]:
         """Persist weekly weather logs once a week ends (no manual submit needed).
 
-        Uses the same Administration weeklyDay + dailyAt gate as weekly reports.
+        Uses the same Administration weeklyDay + weeklyAt gate as weekly reports.
         Only creates missing logs when hourly readings exist; never overwrites a
         human-submitted weekly log.
         """
         settings = self.get_platform_settings()
-        weekly_day = str(settings.get("weeklyDay") or "Saturday")
-        hour, minute = self._parse_daily_at(settings.get("dailyAt"))
+        weekly_day = str(settings.get("weeklyDay") or "Sunday")
+        hour, minute = self._parse_daily_at(settings.get("weeklyAt") or "09:00")
         now = self._report_local_now()
         today = now.date()
         past_cutoff = (now.hour * 60 + now.minute) >= (hour * 60 + minute)
-        compile_offset = self._weekday_offset_from_sunday(weekly_day)
+        compile_offset = self._weekday_offset_from_week_end(weekly_day)
         current_sunday, _ = _sunday_week_bounds(today)
         projects = list(dict.fromkeys(s["project"] for s in WEATHER_STATIONS))
         created: list[dict] = []
         # Current week + prior three: auto-log only weeks that have finalized.
         for week_offset in range(0, 4):
             week_start = current_sunday - timedelta(days=7 * week_offset)
-            compile_day = week_start + timedelta(days=compile_offset)
+            week_end = week_start + timedelta(days=6)
+            compile_day = week_end + timedelta(days=compile_offset)
             finalized = today > compile_day or (
                 today == compile_day and past_cutoff
             )
@@ -4852,7 +4871,7 @@ class PlatformStore:
             # Scoped users only receive schedule settings (not distribution contacts).
             settings = {
                 key: settings[key]
-                for key in ("dailyAt", "weeklyDay", "monthlyDay")
+                for key in ("dailyAt", "weeklyDay", "weeklyAt", "monthlyDay")
                 if key in settings
             }
         return {
@@ -4895,7 +4914,10 @@ class PlatformStore:
             "notifyAdmin": True,
             "notifyHSE": True,
             "dailyAt": "23:59",
-            "weeklyDay": "Saturday",
+            # Weekly data window stays Sunday–Saturday; compile day/time are the
+            # first matching weekday at/after that Saturday (e.g. Sunday 09:00 AST).
+            "weeklyDay": "Sunday",
+            "weeklyAt": "09:00",
             "monthlyDay": 1,
             # Editable in Administration → Report schedule. Test email overrides
             # HSE + Admin + PM inboxes so you can verify delivery on one address.
@@ -6178,19 +6200,23 @@ class PlatformStore:
             self._save_report_packets(packets)
         return packets
 
-    def _weekday_offset_from_sunday(self, name: str) -> int:
+    def _weekday_offset_from_week_end(self, name: str) -> int:
+        """Days after Saturday (week end) when the weekly pack should compile.
+
+        Saturday=0 (end of the Sun–Sat window), Sunday=1 (next morning), … Friday=6.
+        """
         order = [
+            "Saturday",
             "Sunday",
             "Monday",
             "Tuesday",
             "Wednesday",
             "Thursday",
             "Friday",
-            "Saturday",
         ]
-        clean = str(name or "Saturday").strip().title()
+        clean = str(name or "Sunday").strip().title()
         if clean not in order:
-            clean = "Saturday"
+            clean = "Sunday"
         return order.index(clean)
 
     def _calendar_month_shift(self, day: date, months: int) -> date:
@@ -6208,16 +6234,17 @@ class PlatformStore:
     ) -> list[dict]:
         """Build weekly schedule candidates per project + All, not completed reports.
 
-        Current week stays Compiling until Administration weeklyDay at dailyAt;
-        then Dept HSE and Admin each co-sign (status tracks who is still needed).
+        Data window is always Sunday–Saturday. Pack stays Compiling until
+        Administration weeklyDay at weeklyAt on/after that Saturday (e.g. next
+        Sunday 09:00 AST), then Dept HSE / Admin co-sign as configured.
         """
         settings = self.get_platform_settings()
-        weekly_day = str(settings.get("weeklyDay") or "Saturday")
-        hour, minute = self._parse_daily_at(settings.get("dailyAt"))
+        weekly_day = str(settings.get("weeklyDay") or "Sunday")
+        hour, minute = self._parse_daily_at(settings.get("weeklyAt") or "09:00")
         now = self._report_local_now()
         today = now.date()
         past_cutoff = (now.hour * 60 + now.minute) >= (hour * 60 + minute)
-        compile_offset = self._weekday_offset_from_sunday(weekly_day)
+        compile_offset = self._weekday_offset_from_week_end(weekly_day)
 
         by_id = {
             str(item.get("id") or ""): dict(item)
@@ -6239,7 +6266,7 @@ class PlatformStore:
         for week_offset in range(6):
             week_start = current_sunday - timedelta(days=7 * week_offset)
             week_end = week_start + timedelta(days=6)
-            compile_day = week_start + timedelta(days=compile_offset)
+            compile_day = week_end + timedelta(days=compile_offset)
             a = week_start.isoformat()
             b = week_end.isoformat()
             _, week_no = week_from_date(week_end)

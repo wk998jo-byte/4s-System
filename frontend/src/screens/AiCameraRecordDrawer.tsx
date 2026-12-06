@@ -270,6 +270,32 @@ export function AiCameraRecordDrawer({
     return () => window.removeEventListener("keydown", onKey);
   }, [caseId, lightbox, onClose]);
 
+  // Prefill close-out after Admin return so operators only fix what was wrong.
+  useEffect(() => {
+    if (!row) return;
+    const priorAction = field(row, "close_out_action");
+    const hasPrior =
+      Boolean(field(row, "hseo_name_badge")) ||
+      Boolean(priorAction) ||
+      Boolean(field(row, "close_out_picture")) ||
+      Boolean(field(row, "reject_reason"));
+    if (row.status === "open" && hasPrior) {
+      setCloseout({
+        hseo_name_badge: field(row, "hseo_name_badge"),
+        close_out_action:
+          priorAction === "Positive observation" ? "" : priorAction,
+        safelife_reference: field(row, "safelife_ref"),
+      });
+    } else if (row.status === "open") {
+      setCloseout({
+        hseo_name_badge: "",
+        close_out_action: "",
+        safelife_reference: "",
+      });
+    }
+    setCloseOutFile(null);
+  }, [row?.id, row?.status]);
+
   const photos = useMemo(() => {
     if (!row) return [] as PhotoItem[];
     const list: PhotoItem[] = [];
@@ -392,11 +418,15 @@ export function AiCameraRecordDrawer({
     event.preventDefault();
     if (!row || busy) return;
     const positive = isPositiveObservation(row);
+    const priorPicture = field(row, "close_out_picture");
     if (!closeout.hseo_name_badge.trim()) {
       setError("Safety Officer name and badge number are required.");
       return;
     }
-    if (!positive && (!closeout.close_out_action.trim() || !closeOutFile)) {
+    if (
+      !positive &&
+      (!closeout.close_out_action.trim() || (!closeOutFile && !priorPicture))
+    ) {
       setError("All close-out fields are required.");
       return;
     }
@@ -409,7 +439,9 @@ export function AiCameraRecordDrawer({
         await closeOutAiCamera(row.id, {
           hseo_name_badge: closeout.hseo_name_badge,
           close_out_action: positive ? "" : closeout.close_out_action,
-          close_out_picture: uploaded?.url ?? null,
+          close_out_picture: positive
+            ? null
+            : uploaded?.url || priorPicture || null,
           safelife_reference: closeout.safelife_reference.trim() || null,
         }),
       );
@@ -640,10 +672,18 @@ export function AiCameraRecordDrawer({
                     ) : canCloseOut ? (
                       <>
                         <h3>Submit close-out</h3>
+                        {field(row, "reject_reason") ? (
+                          <div className="note red" style={{ margin: "0 0 8px" }}>
+                            <b>Returned by {field(row, "rejected_by") || "Admin"}:</b>{" "}
+                            {field(row, "reject_reason")}
+                          </div>
+                        ) : null}
                         <p className="muted" style={{ fontSize: 12.5, margin: "0 0 8px" }}>
-                          {isPositiveObservation(row)
-                            ? `Positive observation — only the Safety Officer is required. Reported as ${actorName || "signed-in user"}.`
-                            : `The close-out action, picture and Safety Officer move the record to Under Review. Reported as ${actorName || "signed-in user"}.`}
+                          {field(row, "reject_reason")
+                            ? `Previous close-out is loaded and fully editable. Reported as ${actorName || "signed-in user"}.`
+                            : isPositiveObservation(row)
+                              ? `Positive observation — only the Safety Officer is required. Reported as ${actorName || "signed-in user"}.`
+                              : `The close-out action, picture and Safety Officer move the record to Under Review. Reported as ${actorName || "signed-in user"}.`}
                         </p>
                         <form className="closeout-form" onSubmit={(e) => void onSubmitCloseOut(e)}>
                           <label className="fld-ctl">
@@ -688,9 +728,29 @@ export function AiCameraRecordDrawer({
                               />
                               <strong>Drop a picture here or browse</strong>
                               <span>
-                                {closeOutFile?.name || "Image of the corrective action"}
+                                {closeOutFile?.name ||
+                                  (field(row, "close_out_picture")
+                                    ? "Keeping previous close-out picture — choose a file to replace"
+                                    : "Image of the corrective action")}
                               </span>
                             </span>
+                            {!closeOutFile && field(row, "close_out_picture") ? (
+                              <span className="field-note" style={{ display: "block", marginTop: 6 }}>
+                                <SecureMediaImg
+                                  src={
+                                    resolveMediaUrl(field(row, "close_out_picture")) ||
+                                    snapUri("close", row)
+                                  }
+                                  alt="Previous close-out"
+                                  style={{
+                                    maxWidth: "100%",
+                                    maxHeight: 120,
+                                    borderRadius: 6,
+                                    objectFit: "cover",
+                                  }}
+                                />
+                              </span>
+                            ) : null}
                           </label>
                             </>
                           )}

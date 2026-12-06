@@ -387,8 +387,45 @@ def test_weekly_weather_auto_logs_after_week_ends(store, monkeypatch):
             )
         )
         session.commit()
-    # Saturday noon is before default dailyAt 23:59 — week still open.
+    # Saturday noon is before default Sunday 09:00 compile — week still open.
     assert store.ensure_auto_weather_weekly_logs() == []
+
+
+def test_weekly_compiles_sunday_morning_after_saturday_week_end(store, monkeypatch):
+    """Sun–Sat data window; compile on next Sunday at weeklyAt (default 09:00)."""
+    # Week under test: Sun 15 – Sat 21 Nov. Compile = Sun 22 Nov 09:00 AST.
+    add_case(store, day=date(2026, 11, 15))
+    add_case(store, day=date(2026, 11, 21))
+    monkeypatch.setattr(
+        store, "_report_local_now", lambda: datetime(2026, 11, 22, 8, 59, tzinfo=AST)
+    )
+    early = next(
+        p
+        for p in store.reports()["packets"]
+        if p["kind"] == "weekly" and p["a"] == "2026-11-15" and p["scope"] == "Jafurah"
+    )
+    assert early["b"] == "2026-11-21"
+    assert early["status"] == "Compiling"
+
+    monkeypatch.setattr(
+        store, "_report_local_now", lambda: datetime(2026, 11, 22, 9, 0, tzinfo=AST)
+    )
+    ready = next(
+        p
+        for p in store.reports()["packets"]
+        if p["kind"] == "weekly" and p["a"] == "2026-11-15" and p["scope"] == "Jafurah"
+    )
+    assert ready["b"] == "2026-11-21"
+    assert ready["status"] == "Awaiting HSE signature"
+    # Sunday-dated work belongs to the next week, not this pack.
+    add_case(store, day=date(2026, 11, 22))
+    sunday_week = next(
+        p
+        for p in store.reports()["packets"]
+        if p["kind"] == "weekly" and p["a"] == "2026-11-22" and p["scope"] == "Jafurah"
+    )
+    assert sunday_week["b"] == "2026-11-28"
+    assert sunday_week["status"] == "Compiling"
 
 
 def test_transfer_is_saved_not_synthesized_and_receipt_survives_reload(store):
