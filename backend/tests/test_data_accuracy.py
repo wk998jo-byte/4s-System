@@ -206,7 +206,7 @@ def test_weekly_signature_and_scoped_reports_remain_functional(store, monkeypatc
     assert approved["status"] == "Signed"
     assert approved.get("signed")
     assert not approved.get("admin_signed")
-    # All projects weekly: HSE approves, then Admin confirms review.
+    # All projects weekly: either Admin or HSE may sign first; both required.
     all_weekly = next(
         p
         for p in store.reports()["packets"]
@@ -216,16 +216,17 @@ def test_weekly_signature_and_scoped_reports_remain_functional(store, monkeypatc
         store.sign_report(
             all_weekly["id"], actor="Test PM", signature="pm.png", role="receiver"
         )
-    hse = store.sign_report(
-        all_weekly["id"], actor="Test HSE", signature="hse.png", role="dept_hse"
-    )
-    assert hse["status"] == "Awaiting Admin signature"
-    assert hse.get("signed")
-    assert not hse.get("admin_signed")
-    signed = store.sign_report(
+    admin_first = store.sign_report(
         all_weekly["id"], actor="Test Admin", signature="admin.png", role="admin"
     )
+    assert admin_first["status"] == "Awaiting HSE signature"
+    assert admin_first.get("admin_signed")
+    assert not admin_first.get("signed")
+    signed = store.sign_report(
+        all_weekly["id"], actor="Test HSE", signature="hse.png", role="dept_hse"
+    )
     assert signed["status"] == "Signed"
+    assert signed.get("signed")
     assert signed.get("admin_signed")
 
 
@@ -236,19 +237,7 @@ def test_admin_gets_weekly_report_sign_notifications(store, monkeypatch):
     add_case(store, day=date(2026, 11, 15))
     store.reports()  # compile packets
     admin = {"role": "admin", "projects": ["*"]}
-    # Admin notices appear only after HSE approves All-projects weekly.
-    before_hse = [
-        n
-        for n in store.overdue_notifications(admin)["items"]
-        if n["state"] == "report"
-    ]
-    assert before_hse == []
-    for packet in store.reports()["packets"]:
-        if packet.get("kind") != "weekly" or packet.get("scope") != "All projects":
-            continue
-        store.sign_report(
-            packet["id"], actor="Test HSE", signature="hse.png", role="dept_hse"
-        )
+    # Admin notices appear as soon as All-projects weekly is awaiting (HSE optional first).
     notes = store.overdue_notifications(admin)
     report_notes = [n for n in notes["items"] if n["state"] == "report"]
     assert report_notes
