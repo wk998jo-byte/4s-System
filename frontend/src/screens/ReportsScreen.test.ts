@@ -69,7 +69,7 @@ describe("report lists use persisted packets, not browser calendars", () => {
     expect(row.packet?.pm_signed).toEqual(pm);
     expect(generatedReportCount([row])).toBe(1);
   });
-  it("project weekly completes with HSE alone; All-projects weekly needs Admin after HSE", () => {
+  it("project weekly completes with HSE alone; All-projects weekly needs both, either order", () => {
     const hse = { by: "Test HSE", signature: "hse.png", at: "2026-11-01" };
     const admin = { by: "Test Admin", signature: "admin.png", at: "2026-11-02" };
     const projectAwaiting = {
@@ -93,6 +93,14 @@ describe("report lists use persisted packets, not browser calendars", () => {
     expect(
       buildWeeklyReports([allAwaiting], [], ["All projects"])[0].status,
     ).toBe("Awaiting signatures");
+    const allAdminFirst = {
+      ...allAwaiting,
+      admin_signed: admin,
+      status: "Awaiting HSE signature",
+    };
+    expect(buildWeeklyReports([allAdminFirst], [], ["All projects"])[0].status).toBe(
+      "Awaiting HSE signature",
+    );
     const allHse = {
       ...allAwaiting,
       signed: hse,

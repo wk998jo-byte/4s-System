@@ -892,7 +892,6 @@ function ReportViewer({
     signMode &&
     weeklyNeedsAdmin &&
     weeklyAwaiting &&
-    Boolean(report.packet?.signed) &&
     !report.packet?.admin_signed &&
     user?.role === "admin" &&
     Boolean(user.capabilities.sign_weekly_reports);
@@ -1899,7 +1898,7 @@ export function ReportsScreen({
         <article className="v1-kpi">
           <div className="t">Sign-off</div>
           <div className="v" style={{ fontSize: 18 }}>
-            HSE approves weekly · Admin confirms All-projects
+            HSE &amp; Admin co-sign All-projects weekly · either may sign first
           </div>
           <div className="s">
             {awaitingSign} weekly report{awaitingSign === 1 ? "" : "s"} awaiting
@@ -2056,7 +2055,6 @@ export function ReportsScreen({
                         {row.kind === "weekly" &&
                         weeklyNeedsAdminReview(row.scope) &&
                         row.statusTone === "awaiting" &&
-                        Boolean(row.packet?.signed) &&
                         !row.packet?.admin_signed &&
                         user?.role === "admin" &&
                         user.capabilities.sign_weekly_reports ? (

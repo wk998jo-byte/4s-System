@@ -5829,10 +5829,10 @@ class PlatformStore:
                 if for_role == "dept_hse" and packet.get("signed"):
                     continue
                 if for_role == "admin":
-                    # Admin confirms review on All projects weekly only, after HSE approval.
+                    # Admin confirms All projects weekly; either HSE or Admin may sign first.
                     if not self._weekly_requires_admin_review(packet.get("scope")):
                         continue
-                    if not packet.get("signed") or packet.get("admin_signed"):
+                    if packet.get("admin_signed"):
                         continue
                 if for_role is None:
                     needs_admin = self._weekly_requires_admin_review(packet.get("scope"))
@@ -6693,10 +6693,7 @@ class PlatformStore:
                             )
                         item["signed"] = stamp
                     else:
-                        if not item.get("signed"):
-                            raise ValueError(
-                                "Dept HSE must approve this weekly report before Admin review."
-                            )
+                        # Admin may confirm before or after Dept HSE on All projects.
                         if item.get("admin_signed"):
                             raise ValueError(
                                 "This weekly report is already confirmed by Admin."
