@@ -299,6 +299,82 @@ def test_weather_only_reports_use_real_readings_not_station_definitions(store):
     assert {p["a"] for p in packets if p["kind"] == "daily"} == {"2026-11-15"}
 
 
+def test_hw_import_accepts_departments_and_location_aliases(store):
+    from io import BytesIO
+
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["Device", "Serial Number", "Status", "Project"])
+    ws.append(["GPS", "GPS-DEPT-1", "Installed", "Logistics"])
+    ws.append(["GPS", "GPS-DEPT-2", "In Stock", "Salasil RMD"])
+    ws.append(["GPS", "GPS-DEPT-3", "Installed", "YANBU"])
+    ws.append(["GPS", "GPS-DEPT-7", "Installed", "Logistic"])
+    ws.append(["GPS", "GPS-DEPT-4", "Installed", "Medical Devision"])
+    ws.append(["GPS", "GPS-DEPT-5", "Installed", "4S Dept"])
+    ws.append(["GPS", "GPS-DEPT-6", "Installed", "Unknown Yard"])
+    buf = BytesIO()
+    wb.save(buf)
+    result = store.import_hw_register_excel(buf.getvalue())
+    assert result["added"] == 5
+    assert result["imported"] == 5
+    assert any("Unknown Yard" in err for err in result["skipped_errors"])
+    assert any("Logistic" in err for err in result["skipped_errors"])
+    hw = store.get_hw()
+    assert hw["department_counts"]["Logistics"]["GPS"] == 1
+    assert hw["department_counts"]["Salasil RMD Yard"]["GPS"] == 1
+    assert hw["department_counts"]["4S Department"]["GPS"] == 1
+    assert hw["project_counts"]["Yanbu"]["GPS"] == 1
+    assert hw["project_counts"]["Medical Division"]["GPS"] == 1
+    serials = {item["serial"]: item["project"] for item in store.get_hw_register()["items"]}
+    assert serials["GPS-DEPT-1"] == "Logistics"
+    assert serials["GPS-DEPT-2"] == "Salasil RMD Yard"
+    assert serials["GPS-DEPT-3"] == "Yanbu"
+
+
+def test_admin_added_department_is_accepted_on_hw_import(store):
+    from io import BytesIO
+
+    from openpyxl import Workbook
+
+    store.catalog.add("department", "Khurais")
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["Device", "Serial Number", "Status", "Project"])
+    ws.append(["GPS", "GPS-KHURAIS-1", "Installed", "KHURAIS"])
+    buf = BytesIO()
+    wb.save(buf)
+    result = store.import_hw_register_excel(buf.getvalue())
+    assert result["added"] == 1
+    assert result["skipped_errors"] == []
+    assert store.get_hw()["department_counts"]["Khurais"]["GPS"] == 1
+    assert store.get_hw_register()["items"][0]["project"] == "Khurais"
+
+
+def test_admin_added_departments_stay_active_after_catalog_seed(store):
+    from app.db.models import ListItemRow
+
+    with store._sessions() as session:
+        session.add(
+            ListItemRow(
+                id="dept-custom-khurais",
+                list_type="department",
+                label="Khurais",
+                is_active=True,
+                sort_order=99,
+            )
+        )
+        session.commit()
+    store._seed_asset_classifications()
+    labels = {
+        item["label"]: item["is_active"]
+        for item in store.catalog.get("department", active_only=False)
+    }
+    assert labels.get("Khurais") is True
+    assert labels.get("Logistics") is True
+
+
 def test_register_and_inventory_round_trip(store):
     created = store.add_hw_register_item(HwRegisterCreate(
         device="Smart Watch", serial="TEST-SW-1", status="Assigned", project="Yanbu",
