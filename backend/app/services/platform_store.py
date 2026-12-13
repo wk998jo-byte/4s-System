@@ -1474,7 +1474,8 @@ class PlatformStore:
             "dashcam_alert_summary", LIST_SEEDS["dashcam_alert_summary"]
         )
         self._sync_list_labels("ai_camera_category", LIST_SEEDS["ai_camera_category"])
-        self._sync_list_labels("department", LIST_SEEDS["department"])
+        # Keep admin-added departments; only insert missing seed labels.
+        self._ensure_list_labels("department", LIST_SEEDS["department"])
 
     def list_assets(
         self,
@@ -4307,6 +4308,14 @@ class PlatformStore:
         legacy_dept = {"avl": "GPS", "dashcam": "Dashcam"}
         type_aliases = {label.lower(): label for label in next(iter(dept.values()), {})}
         type_aliases.update({old.lower(): new for old, new in legacy_dept.items()})
+        # Keep inventory for admin-added departments even if temporarily inactive.
+        for name, previous in saved_dept.items():
+            if name in dept:
+                continue
+            dept[name] = {
+                dtype: 0
+                for dtype in next(iter(dept.values()), {"GPS": 0})
+            }
         for name, counts in dept.items():
             previous = dict(saved_dept.get(name) or {})
             # Normalize legacy / mismatched keys onto current catalog labels.
@@ -4493,14 +4502,20 @@ class PlatformStore:
             raise ValueError(
                 "Status “Assigned” is only allowed for Smart Helmet and Smart Watch."
             )
-        if device == "AI Camera" and project not in {
-            "Jafurah",
-            "Yanbu",
-            "Ras Tanura",
-            "MGS",
-            "Salasil",
-            "Dhahran",
-        }:
+        resolved = self._resolve_hw_location(project)
+        if resolved is None:
+            raise ValueError(f"Unknown project or department “{project}”.")
+        project, location_kind = resolved
+        if device == "AI Camera" and (
+            location_kind != "project" or project not in {
+                "Jafurah",
+                "Yanbu",
+                "Ras Tanura",
+                "MGS",
+                "Salasil",
+                "Dhahran",
+            }
+        ):
             raise ValueError(
                 "AI cameras can only be at Jafurah, Yanbu, Ras Tanura, MGS, Salasil, or Dhahran."
             )
@@ -4530,14 +4545,17 @@ class PlatformStore:
         items.sort(key=lambda item: str(item.get("serial") or ""))
         self._save_hw_register_items(items)
 
+        self._ensure_list_labels("department", list(self._HW_SCREENSHOT_DEPARTMENTS))
         state = self._align_hw(self._hw_state())
         project_counts = {
             site: dict(counts) for site, counts in state["project"].items()
         }
-        self._adjust_hw_project_count(project_counts, project, device, 1)
         dept_counts = {
             name: dict(counts) for name, counts in state["department"].items()
         }
+        self._adjust_hw_location_count(
+            project_counts, dept_counts, project, device, 1
+        )
         self._redistribute_ai_cameras(project_counts, dept_counts)
         with self._lock, self._sessions() as session:
             hw_row = session.get(AppStateRow, "hw")
@@ -4632,6 +4650,127 @@ class PlatformStore:
             0, int(project_counts[site].get(device) or 0) + delta
         )
 
+    def _adjust_hw_department_count(
+        self,
+        dept_counts: dict[str, dict[str, int]],
+        name: str,
+        device: str,
+        delta: int,
+    ) -> None:
+        if name not in dept_counts:
+            types = [item["label"] for item in self.catalog.get("scc_device_type")]
+            dept_counts[name] = {dtype: 0 for dtype in types}
+        if device not in dept_counts[name]:
+            dept_counts[name][device] = 0
+        dept_counts[name][device] = max(
+            0, int(dept_counts[name].get(device) or 0) + delta
+        )
+
+    # Spreadsheet / fleet labels that should resolve to a hardware site or department.
+    _HW_LOCATION_ALIASES: dict[str, str] = {
+        "salasil rmd": "Salasil RMD Yard",
+        "salasil rmd yard": "Salasil RMD Yard",
+        "rmd-salasil": "Salasil RMD Yard",
+        "rmd salasil": "Salasil RMD Yard",
+        "salasil-fab": "Salasil Fabrication Shop",
+        "salasil -fab": "Salasil Fabrication Shop",
+        "salasil fab": "Salasil Fabrication Shop",
+        "fabrication": "Salasil Fabrication Shop",
+        "4s dept": "4S Department",
+        "4s department": "4S Department",
+        "medical devision": "Medical Division",
+        "medical division": "Medical Division",
+        "medical devision - jafurah": "Jafurah",
+        "medical devision-rt": "Ras Tanura",
+        "medical devision-mgs": "MGS",
+        "medical devision- mgs": "MGS",
+        "medical devision - sanad 1212": "Medical Division",
+        "yanbu - emergency": "Yanbu",
+        "transport": "Transportation",
+        "procurment": "Procurement",
+        "workshop administration": "Workshop",
+        "workshop adminstration": "Workshop",
+        "aramco emergency job": "Aramco Emergency Job",
+        "mgs riyadh": "MGS",
+    }
+
+    _HW_SCREENSHOT_DEPARTMENTS: tuple[str, ...] = (
+        "Salasil RMD Yard",
+        "Dhahran Yard",
+        "Salasil Fabrication Shop",
+        "Rig Move",
+        "Facility",
+        "Pipe Dolly",
+        "Logistics",
+        "Medical Division",
+        "Transportation",
+        "4S Department",
+        "Construction",
+        "IT",
+        "Workshop",
+        "HR",
+        "Zuluf",
+        "Procurement",
+        "Safaniya",
+    )
+
+    @staticmethod
+    def _hw_location_key(value: object) -> str:
+        """Same text, ignoring case and surrounding spaces."""
+        return str(value or "").strip().casefold()
+
+    def _resolve_hw_location(self, raw: object) -> tuple[str, str] | None:
+        """Map an import location to (canonical label, 'project' | 'department')."""
+        text = str(raw or "").strip()
+        if not text:
+            return None
+        key = self._hw_location_key(text)
+        candidate = self._HW_LOCATION_ALIASES.get(key, text)
+        cand_key = self._hw_location_key(candidate)
+
+        sites = [
+            str(item.get("label") or "").strip()
+            for item in self.catalog.get("hw_site")
+        ]
+        # Any department on the admin list, including newly added names.
+        depts = [
+            str(item.get("label") or "").strip()
+            for item in self.catalog.get("department", active_only=False)
+        ]
+        for label in self._HW_SCREENSHOT_DEPARTMENTS:
+            if label not in depts:
+                depts.append(label)
+
+        site_map = {self._hw_location_key(label): label for label in sites if label}
+        dept_map = {self._hw_location_key(label): label for label in depts if label}
+        # Names that exist as both a hardware site and a department stay on the site.
+        if cand_key in site_map:
+            return site_map[cand_key], "project"
+        if cand_key in dept_map:
+            return dept_map[cand_key], "department"
+        return None
+
+    def _adjust_hw_location_count(
+        self,
+        project_counts: dict[str, dict[str, int]],
+        dept_counts: dict[str, dict[str, int]],
+        location: str,
+        device: str,
+        delta: int,
+    ) -> None:
+        resolved = self._resolve_hw_location(location)
+        if resolved is None:
+            if location in dept_counts:
+                self._adjust_hw_department_count(dept_counts, location, device, delta)
+            else:
+                self._adjust_hw_project_count(project_counts, location, device, delta)
+            return
+        label, kind = resolved
+        if kind == "department":
+            self._adjust_hw_department_count(dept_counts, label, device, delta)
+        else:
+            self._adjust_hw_project_count(project_counts, label, device, delta)
+
     def import_hw_register_excel(self, content: bytes) -> dict:
         """Parse Device Register Excel and merge into HW register + dashboard counts."""
         try:
@@ -4660,12 +4799,9 @@ class PlatformStore:
                 "Template must include Device, Serial Number, Status, and Project columns."
             )
 
+        self._ensure_list_labels("department", list(self._HW_SCREENSHOT_DEPARTMENTS))
         device_aliases = self._hw_device_aliases()
         status_aliases = self._hw_status_aliases()
-        valid_sites = {
-            str(item.get("label") or "").strip()
-            for item in self.catalog.get("hw_site")
-        }
         system_by_device = {
             "AI Camera": "4S",
             "Edge Server": "4S",
@@ -4716,18 +4852,23 @@ class PlatformStore:
                     f"Smart Helmet and Smart Watch (got “{device}”)."
                 )
                 continue
-            project = str(project_raw or "").strip()
-            if project not in valid_sites:
+            resolved = self._resolve_hw_location(project_raw)
+            if resolved is None:
+                project = str(project_raw or "").strip()
                 errors.append(f"Row {row_idx}: unknown project “{project}”.")
                 continue
-            if device == "AI Camera" and project not in {
-                "Jafurah",
-                "Yanbu",
-                "Ras Tanura",
-                "MGS",
-                "Salasil",
-                "Dhahran",
-            }:
+            project, location_kind = resolved
+            if device == "AI Camera" and (
+                location_kind != "project"
+                or project not in {
+                    "Jafurah",
+                    "Yanbu",
+                    "Ras Tanura",
+                    "MGS",
+                    "Salasil",
+                    "Dhahran",
+                }
+            ):
                 errors.append(
                     f"Row {row_idx}: AI cameras can only be at Jafurah, Yanbu, "
                     f"Ras Tanura, MGS, Salasil, or Dhahran (got “{project}”)."
@@ -4761,14 +4902,21 @@ class PlatformStore:
         project_counts = {
             site: dict(counts) for site, counts in state["project"].items()
         }
+        dept_counts = {
+            name: dict(counts) for name, counts in state["department"].items()
+        }
         added = 0
         updated = 0
         for item in parsed:
             key = item["serial"].lower()
             prev = by_serial.get(key)
             if prev is None:
-                self._adjust_hw_project_count(
-                    project_counts, item["project"], item["device"], 1
+                self._adjust_hw_location_count(
+                    project_counts,
+                    dept_counts,
+                    item["project"],
+                    item["device"],
+                    1,
                 )
                 by_serial[key] = item
                 added += 1
@@ -4776,11 +4924,15 @@ class PlatformStore:
             old_project = str(prev.get("project") or "")
             old_device = str(prev.get("device") or "")
             if old_project != item["project"] or old_device != item["device"]:
-                self._adjust_hw_project_count(
-                    project_counts, old_project, old_device, -1
+                self._adjust_hw_location_count(
+                    project_counts, dept_counts, old_project, old_device, -1
                 )
-                self._adjust_hw_project_count(
-                    project_counts, item["project"], item["device"], 1
+                self._adjust_hw_location_count(
+                    project_counts,
+                    dept_counts,
+                    item["project"],
+                    item["device"],
+                    1,
                 )
             # Keep the original registration timestamp for period as-of counts.
             registered = (
@@ -4805,9 +4957,7 @@ class PlatformStore:
             row = session.get(AppStateRow, "hw")
             value = {
                 "project": project_counts,
-                "department": {
-                    name: dict(counts) for name, counts in state["department"].items()
-                },
+                "department": dept_counts,
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
             if row:

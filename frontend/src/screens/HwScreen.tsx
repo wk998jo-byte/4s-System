@@ -840,7 +840,12 @@ export function HwScreen() {
   const filteredRegister = useMemo(() => {
     const q = search.trim().toLowerCase();
     return register.filter((row) => {
-      if (!scopedProjects.includes(row.project)) return false;
+      const isDepartment = catalogDepartments.includes(row.project);
+      const departmentVisible =
+        isDepartment &&
+        hasAllProjectAccess &&
+        !(view === "projects" && projectFilter);
+      if (!scopedProjects.includes(row.project) && !departmentVisible) return false;
       if (deviceFilter !== "All" && row.device !== deviceFilter) return false;
       if (statusFilter !== "All" && row.status !== statusFilter) return false;
       if (!q) return true;
@@ -850,7 +855,17 @@ export function HwScreen() {
         row.project.toLowerCase().includes(q)
       );
     });
-  }, [register, scopedProjects, deviceFilter, statusFilter, search]);
+  }, [
+    register,
+    scopedProjects,
+    deviceFilter,
+    statusFilter,
+    search,
+    catalogDepartments,
+    hasAllProjectAccess,
+    view,
+    projectFilter,
+  ]);
 
   const filteredTransfers = useMemo(
     () =>
