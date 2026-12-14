@@ -1806,7 +1806,7 @@ export function DashboardScreen({
           end_date: range.endIso,
         }),
         fetchCases(),
-        fetchOverdueNotifications().catch(() => ({
+        fetchOverdueNotifications({ fresh: true }).catch(() => ({
           items: [] as OverdueNotificationItem[],
           counts: { all: 0, esc: 0, over: 0, soon: 0 },
         })),

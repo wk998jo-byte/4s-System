@@ -301,6 +301,7 @@ export function AppShell({
 
   useEffect(() => {
     const ping = async () => {
+      if (document.visibilityState === "hidden") return;
       try {
         const health = await fetchHealth();
         setConnected(health.status === "ok");
@@ -311,14 +312,22 @@ export function AppShell({
       }
     };
     void ping();
-    const timer = window.setInterval(() => void ping(), 15000);
-    return () => window.clearInterval(timer);
+    const timer = window.setInterval(() => void ping(), 60000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void ping();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, []);
 
   useEffect(() => {
     let cancelled = false;
-    const load = () => {
-      fetchOverdueNotifications()
+    const load = (fresh = false) => {
+      if (!fresh && document.visibilityState === "hidden") return;
+      fetchOverdueNotifications(fresh ? { fresh: true } : undefined)
         .then((data) => {
           if (!cancelled) setOverdue(data);
         })
@@ -327,22 +336,27 @@ export function AppShell({
         });
     };
     load();
-    const timer = window.setInterval(load, 30000);
-    const onCasesChanged = () => load();
-    const onSettingsChanged = () => load();
+    const timer = window.setInterval(() => load(), 30000);
+    const onCasesChanged = () => load(true);
+    const onSettingsChanged = () => load(true);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") load(true);
+    };
     window.addEventListener("scc-cases-changed", onCasesChanged);
     window.addEventListener("scc-settings-changed", onSettingsChanged);
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
       window.removeEventListener("scc-cases-changed", onCasesChanged);
       window.removeEventListener("scc-settings-changed", onSettingsChanged);
+      document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [route]);
+  }, []);
 
   useEffect(() => {
     if (!notifOpen) return;
-    fetchOverdueNotifications()
+    fetchOverdueNotifications({ fresh: true })
       .then((data) => setOverdue(data))
       .catch(() => setOverdue(null));
   }, [notifOpen]);

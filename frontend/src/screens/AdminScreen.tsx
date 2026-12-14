@@ -486,7 +486,7 @@ export function AdminScreen() {
 
   async function refreshOverdueCounts() {
     try {
-      const data = await fetchOverdueNotifications();
+      const data = await fetchOverdueNotifications({ fresh: true });
       const totals = data.system_counts || data.counts;
       setOverdueCounts({
         esc: totals.esc,

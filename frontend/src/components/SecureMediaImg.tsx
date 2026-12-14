@@ -42,8 +42,13 @@ export function SecureMediaImg({ src, alt = "", ...rest }: Props) {
 
   useEffect(() => {
     const onMedia = () => {
-      // New token minted (keepalive / focus) — restamp without burning retries.
-      rebake(false);
+      // Stamp a token onto images that loaded before one existed.
+      // Already-authorized images keep their current URL so keepalive does
+      // not re-download every visible attachment.
+      setCurrent((prev) => {
+        if (prev && prev.includes("media_token=")) return prev;
+        return withFreshMediaToken(src, { bust: false });
+      });
     };
     window.addEventListener("scc-media-token", onMedia);
     return () => window.removeEventListener("scc-media-token", onMedia);
@@ -55,7 +60,7 @@ export function SecureMediaImg({ src, alt = "", ...rest }: Props) {
     retrying.current = true;
     attempts.current += 1;
     try {
-      await refreshMediaToken();
+      await refreshMediaToken({ force: true });
       // Brief pause helps Replit object-storage transient misses.
       await new Promise((r) => window.setTimeout(r, 250 * attempts.current));
       rebake(true);
