@@ -7,10 +7,12 @@ import {
   type ReactNode,
 } from "react";
 import {
+  addAsset,
   addListItem,
   createUser,
   deleteListItem,
   deleteUser,
+  fetchAssets,
   fetchAuditLog,
   fetchCases,
   fetchCatalog,
@@ -24,6 +26,7 @@ import {
   savePlatformSettings,
   updateListItem,
   updateUser,
+  type AssetItem,
   type AuditLogItem,
   type ListItem,
 } from "../api/scc";
@@ -307,6 +310,13 @@ export function AdminScreen() {
   const [activeList, setActiveList] = useState("");
   const [listItems, setListItems] = useState<ListItem[]>([]);
   const [listAdd, setListAdd] = useState("");
+  const [assetItems, setAssetItems] = useState<AssetItem[]>([]);
+  const [assetQuery, setAssetQuery] = useState("");
+  const [assetNumber, setAssetNumber] = useState("");
+  const [assetCategory, setAssetCategory] = useState("");
+  const [assetType, setAssetType] = useState("");
+  const [assetCategories, setAssetCategories] = useState<ListItem[]>([]);
+  const [assetTypes, setAssetTypes] = useState<ListItem[]>([]);
   const [integStats, setIntegStats] = useState(INTEG_STATS);
 
   const showToast = useCallback((msg: string) => {
@@ -393,6 +403,12 @@ export function AdminScreen() {
             }
           }),
         );
+        try {
+          const assets = await fetchAssets();
+          counts.asset_number = assets.items.length;
+        } catch {
+          counts.asset_number = 0;
+        }
         setListCounts(counts);
       } catch (err) {
         setError(errorMessage(err));
@@ -403,6 +419,24 @@ export function AdminScreen() {
   useEffect(() => {
     if (!activeList) {
       setListItems([]);
+      return;
+    }
+    if (activeList === "asset_number") {
+      void Promise.all([
+        fetchAssets(),
+        fetchList("vehicle_type"),
+        fetchList("model"),
+      ])
+        .then(([assets, categories, types]) => {
+          setAssetItems(assets.items);
+          setAssetCategories(categories.items);
+          setAssetTypes(types.items);
+          setListCounts((prev) => ({
+            ...prev,
+            asset_number: assets.items.length,
+          }));
+        })
+        .catch((err) => setError(errorMessage(err)));
       return;
     }
     void fetchList(activeList, { includeInactive: true })
@@ -479,6 +513,16 @@ export function AdminScreen() {
     return rows;
   }, [auditRows, auditMod, auditQ]);
 
+  const visibleAssets = useMemo(() => {
+    const q = assetQuery.trim().toLowerCase();
+    if (!q) return assetItems;
+    return assetItems.filter((item) =>
+      `${item.asset_number} ${item.asset_category} ${item.asset_type}`
+        .toLowerCase()
+        .includes(q),
+    );
+  }, [assetItems, assetQuery]);
+
   const auditPer = 25;
   const auditPages = Math.max(1, Math.ceil(filteredAudit.length / auditPer));
   const pageSafe = Math.min(auditPage, auditPages - 1);
@@ -486,7 +530,7 @@ export function AdminScreen() {
 
   async function refreshOverdueCounts() {
     try {
-      const data = await fetchOverdueNotifications();
+      const data = await fetchOverdueNotifications({ fresh: true });
       const totals = data.system_counts || data.counts;
       setOverdueCounts({
         esc: totals.esc,
@@ -699,6 +743,21 @@ export function AdminScreen() {
 
   async function refreshActiveList() {
     if (!activeList) return;
+    if (activeList === "asset_number") {
+      const [assets, categories, types] = await Promise.all([
+        fetchAssets(),
+        fetchList("vehicle_type"),
+        fetchList("model"),
+      ]);
+      setAssetItems(assets.items);
+      setAssetCategories(categories.items);
+      setAssetTypes(types.items);
+      setListCounts((prev) => ({
+        ...prev,
+        asset_number: assets.items.length,
+      }));
+      return;
+    }
     const data = await fetchList(activeList, { includeInactive: true });
     setListItems(data.items);
     setListCounts((prev) => ({
@@ -772,6 +831,28 @@ export function AdminScreen() {
         })
         .catch(() => undefined);
       showToast(`Deleted "${item.label}"`);
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  }
+
+  async function onAddAsset(event: FormEvent) {
+    event.preventDefault();
+    const number = assetNumber.trim();
+    if (!number || !assetCategory || !assetType) return;
+    setError(null);
+    try {
+      await addAsset({
+        asset_number: number,
+        asset_category: assetCategory,
+        asset_type: assetType,
+      });
+      setAssetNumber("");
+      setAssetCategory("");
+      setAssetType("");
+      await refreshActiveList();
+      notifyListsChanged();
+      showToast(`Added "${number}" — forms updated`);
     } catch (err) {
       setError(errorMessage(err));
     }
@@ -1337,15 +1418,118 @@ export function AdminScreen() {
                   <span className="n">{listCounts[type] ?? 0}</span>
                 </button>
               ))}
+              <button
+                type="button"
+                className={`adm-list-chip${activeList === "asset_number" ? " on" : ""}`}
+                onClick={() => setActiveList("asset_number")}
+              >
+                <span>Asset Number</span>
+                <span className="n">{listCounts.asset_number ?? 0}</span>
+              </button>
             </div>
           </Card>
           <Card
-            title={LIST_LABEL[activeList] ?? activeList ?? "List"}
+            title={
+              activeList === "asset_number"
+                ? "Asset Number"
+                : LIST_LABEL[activeList] ?? activeList ?? "List"
+            }
             sub={
-              listNotes[activeList] ||
-              "Values appear in the forms straight away. Disabling keeps old records unchanged."
+              activeList === "asset_number"
+                ? "New asset numbers appear in the forms straight away. Category and type come from the current lists."
+                : listNotes[activeList] ||
+                  "Values appear in the forms straight away. Disabling keeps old records unchanged."
             }
           >
+            {activeList === "asset_number" ? (
+              <>
+                <div className="adm-toolbar">
+                  <input
+                    className="inp"
+                    style={{ flex: 1 }}
+                    placeholder="Search asset number, category or type"
+                    value={assetQuery}
+                    onChange={(event) => setAssetQuery(event.target.value)}
+                  />
+                </div>
+                <div className="tbl-wrap">
+                  <table className="tbl adm-tbl">
+                    <thead>
+                      <tr>
+                        <th>#</th>
+                        <th>Asset number</th>
+                        <th>Category</th>
+                        <th>Type</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {visibleAssets.length === 0 ? (
+                        <tr>
+                          <td className="empty" colSpan={4}>
+                            No matching assets
+                          </td>
+                        </tr>
+                      ) : (
+                        visibleAssets.map((item, i) => (
+                          <tr key={item.asset_number}>
+                            <td className="mono">{i + 1}</td>
+                            <td className="mono">{item.asset_number}</td>
+                            <td>{item.asset_category}</td>
+                            <td>{item.asset_type}</td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+                <form
+                  className="adm-toolbar"
+                  style={{ marginTop: 14 }}
+                  onSubmit={(event) => void onAddAsset(event)}
+                >
+                  <input
+                    className="inp"
+                    style={{ flex: 1, minWidth: 160 }}
+                    placeholder="Add asset number"
+                    value={assetNumber}
+                    onChange={(event) => setAssetNumber(event.target.value)}
+                    required
+                  />
+                  <select
+                    className="sel"
+                    value={assetCategory}
+                    onChange={(event) => setAssetCategory(event.target.value)}
+                    required
+                    aria-label="Asset category"
+                  >
+                    <option value="">Category…</option>
+                    {assetCategories.map((item) => (
+                      <option key={item.id} value={item.label}>
+                        {item.label}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    className="sel"
+                    value={assetType}
+                    onChange={(event) => setAssetType(event.target.value)}
+                    required
+                    aria-label="Asset type"
+                  >
+                    <option value="">Type…</option>
+                    {assetTypes.map((item) => (
+                      <option key={item.id} value={item.label}>
+                        {item.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button type="submit" className="btn dark sm">
+                    <PlusIcon /> Add asset
+                  </button>
+                </form>
+              </>
+            ) : (
+              <>
             <form className="adm-toolbar" onSubmit={(event) => void onAddListValue(event)}>
               <input
                 className="inp"
@@ -1413,6 +1597,8 @@ export function AdminScreen() {
                 </tbody>
               </table>
             </div>
+              </>
+            )}
           </Card>
         </div>
       ) : null}

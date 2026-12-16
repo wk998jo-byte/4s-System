@@ -26,6 +26,12 @@ class ListItemUpdate(BaseModel):
     is_active: bool = True
 
 
+class AssetCreate(BaseModel):
+    asset_number: str = Field(..., min_length=1, max_length=80)
+    asset_category: str = Field(..., min_length=1, max_length=120)
+    asset_type: str = Field(..., min_length=1, max_length=120)
+
+
 class CaseSummary(BaseModel):
     id: str
     case_id: str

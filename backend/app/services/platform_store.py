@@ -6,6 +6,7 @@ Unauthenticated prototype. PostgreSQL is supported if DATABASE_URL is set.
 from __future__ import annotations
 
 import re
+from copy import deepcopy
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 import hashlib
@@ -15,7 +16,7 @@ from threading import RLock
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import text
+from sqlalchemy import func, text
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.config import get_settings
@@ -346,6 +347,8 @@ class PlatformStore:
         self._sessions = make_session_factory(self._engine)
         self.catalog = Catalog(self._sessions)
         self._lock = RLock()
+        self._report_compile_cache: tuple[str, list[dict]] | None = None
+        self._report_compile_generation = 0
         self._ensure_state()
 
     def storage_label(self) -> str:
@@ -1506,6 +1509,53 @@ class PlatformStore:
                 }
                 for row in rows
             ]
+
+    def add_asset(self, asset_number: str, asset_category: str, asset_type: str) -> dict:
+        """Register a new asset number against an existing category and type."""
+        number = (asset_number or "").strip()
+        category = (asset_category or "").strip()
+        kind = (asset_type or "").strip()
+        if not number:
+            raise ValueError("Asset number is required.")
+        if not category:
+            raise ValueError("Asset category is required.")
+        if not kind:
+            raise ValueError("Asset type is required.")
+        categories = {
+            str(item.get("label") or "").strip()
+            for item in self.catalog.get("vehicle_type")
+            if item.get("is_active", True)
+        }
+        types = {
+            str(item.get("label") or "").strip()
+            for item in self.catalog.get("model")
+            if item.get("is_active", True)
+        }
+        if category not in categories:
+            raise ValueError("Choose an asset category from the current list.")
+        if kind not in types:
+            raise ValueError("Choose an asset type from the current list.")
+        with self._lock, self._sessions() as session:
+            existing = (
+                session.query(AssetClassificationRow)
+                .filter(func.lower(AssetClassificationRow.asset_number) == number.lower())
+                .first()
+            )
+            if existing is not None:
+                raise ValueError("That asset number is already in the asset list.")
+            session.add(
+                AssetClassificationRow(
+                    asset_number=number,
+                    asset_category=category,
+                    asset_type=kind,
+                )
+            )
+            session.commit()
+        return {
+            "asset_number": number,
+            "asset_category": category,
+            "asset_type": kind,
+        }
 
     def asset_meta(self) -> dict:
         with self._sessions() as session:
@@ -6286,7 +6336,71 @@ class PlatformStore:
                 rebuilt.append(item)
         return rebuilt
 
+    def _report_compile_key(self) -> str:
+        """Fingerprint source rows, schedule, and the AST minute."""
+        settings = self.get_platform_settings()
+        schedule = {
+            key: settings.get(key)
+            for key in ("dailyAt", "weeklyDay", "weeklyAt", "monthlyDay")
+        }
+        now = self._report_local_now()
+        with self._sessions() as session:
+            cases = [
+                (
+                    row.id,
+                    row.status,
+                    row.project,
+                    row.department,
+                    row.occurred_on.isoformat() if row.occurred_on else "",
+                    bool(row.is_deleted),
+                    row.record_type,
+                    row.title,
+                    repr(row.fields or {}),
+                )
+                for row in session.query(CaseRow).all()
+            ]
+            weather = [
+                (
+                    row.id,
+                    row.project,
+                    row.observed_on.isoformat() if row.observed_on else "",
+                    row.status,
+                    str(row.updated_at or ""),
+                )
+                for row in session.query(WeatherHourlyReadingRow).all()
+            ]
+            logs = [
+                (row.id, row.project, row.week_start.isoformat(), row.hours_logged)
+                for row in session.query(WeatherWeeklyLogRow).all()
+            ]
+            weather_state = session.get(AppStateRow, "weather")
+            sheets = weather_state.value if weather_state else None
+            stored = session.get(AppStateRow, "report_packets")
+            packets = stored.value if stored and isinstance(stored.value, list) else []
+        payload = {
+            "minute": now.strftime("%Y-%m-%dT%H:%M"),
+            "schedule": schedule,
+            "cases": sorted(cases),
+            "weather": sorted(weather),
+            "logs": sorted(logs),
+            "sheets": sheets,
+            "packets": packets,
+            "generation": self._report_compile_generation,
+        }
+        raw = repr(payload).encode("utf-8", "replace")
+        return hashlib.sha256(raw).hexdigest()
+
     def _report_packets(self) -> list[dict]:
+        with self._lock:
+            cache_key = self._report_compile_key()
+            cached = self._report_compile_cache
+            if cached and cached[0] == cache_key:
+                return deepcopy(cached[1])
+            packets = self._compile_report_packets()
+            self._report_compile_cache = (self._report_compile_key(), deepcopy(packets))
+            return packets
+
+    def _compile_report_packets(self) -> list[dict]:
         projects = [item["label"] for item in self.catalog.get("project")]
 
         with self._sessions() as session:
@@ -6759,6 +6873,8 @@ class PlatformStore:
         return packets
 
     def _save_report_packets(self, packets: list[dict]) -> None:
+        self._report_compile_cache = None
+        self._report_compile_generation += 1
         with self._lock, self._sessions() as session:
             row = session.get(AppStateRow, "report_packets")
             if row:
@@ -6802,6 +6918,14 @@ class PlatformStore:
         return {"name": name, "email": email, "test_override": bool(test)}
 
     def sign_report(self, report_id: str, *, actor: str, signature: str, role: str) -> dict:
+        with self._lock:
+            return self._sign_report_locked(
+                report_id, actor=actor, signature=signature, role=role
+            )
+
+    def _sign_report_locked(
+        self, report_id: str, *, actor: str, signature: str, role: str
+    ) -> dict:
         packets = self._report_packets()
         sig = (signature or "").strip()
         if not sig:

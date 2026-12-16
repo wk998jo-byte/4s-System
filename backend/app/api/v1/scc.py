@@ -8,6 +8,7 @@ from app.schemas.auth import ConfirmDelete, RejectBody, UserOut, actor_label
 from app.schemas.scc import (
     AiCameraCloseOut,
     AiCameraCreate,
+    AssetCreate,
     AiCameraSafelifeUpdate,
     CaseAdminUpdate,
     CaseDetail,
@@ -173,6 +174,25 @@ def list_assets(
         ),
         "meta": platform_store.asset_meta(),
     }
+
+
+@router.post("/assets", status_code=201)
+def add_asset(payload: AssetCreate, user: UserOut = Depends(require_admin)):
+    try:
+        item = platform_store.add_asset(
+            payload.asset_number, payload.asset_category, payload.asset_type
+        )
+    except ValueError as exc:
+        _http_value_error(exc)
+    platform_store.record_audit(
+        actor_user_id=user.id,
+        actor_name=actor_label(user),
+        action="asset_added",
+        category="lists",
+        summary=f"Added asset {item['asset_number']}",
+        details=item,
+    )
+    return item
 
 
 @router.get("/lists/{list_type}", response_model=ListCollection)

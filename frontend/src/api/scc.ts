@@ -1,4 +1,4 @@
-import { getMediaToken, setMediaToken } from "../auth/session";
+import { getMediaToken, getToken, setMediaToken } from "../auth/session";
 import { getApiBaseUrl, joinUrl } from "./client";
 import { request } from "./http";
 
@@ -178,9 +178,20 @@ export function withFreshMediaToken(
 
 /** Coalesce parallel refreshes (many thumbs failing at once). */
 let mediaTokenInflight: Promise<string | null> | null = null;
+let lastMediaRefreshAt = 0;
+const MEDIA_REFRESH_COOLDOWN_MS = 10 * 60 * 1000;
 
 /** Mint/refresh attachment token while the API session is still valid. */
-export async function refreshMediaToken(): Promise<string | null> {
+export async function refreshMediaToken(options?: { force?: boolean }): Promise<string | null> {
+  const existing = getMediaToken();
+  if (
+    !options?.force &&
+    existing &&
+    lastMediaRefreshAt > 0 &&
+    Date.now() - lastMediaRefreshAt < MEDIA_REFRESH_COOLDOWN_MS
+  ) {
+    return existing;
+  }
   if (mediaTokenInflight) return mediaTokenInflight;
   mediaTokenInflight = (async () => {
     try {
@@ -191,6 +202,7 @@ export async function refreshMediaToken(): Promise<string | null> {
       const token = result.media_token || null;
       if (token) {
         setMediaToken(token);
+        lastMediaRefreshAt = Date.now();
         window.dispatchEvent(new Event("scc-media-token"));
       }
       return token;
@@ -570,6 +582,16 @@ export const fetchAssets = (params?: {
   }>(`/api/v1/assets${qs ? `?${qs}` : ""}`);
 };
 
+export const addAsset = (body: {
+  asset_number: string;
+  asset_category: string;
+  asset_type: string;
+}) =>
+  request<AssetItem>("/api/v1/assets", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
 export const fetchReports = () => request<ReportsPayload>("/api/v1/reports");
 export const fetchPerformance = (
   params: {
@@ -903,22 +925,67 @@ export type OverdueNotificationItem = {
   href_hint?: string;
 };
 
-export const fetchOverdueNotifications = () =>
-  request<{
-    items: OverdueNotificationItem[];
-    counts: { esc: number; over: number; soon: number; report?: number; all: number };
-    /** Unfiltered SLA totals (before role / notify-toggle filtering). */
-    system_counts?: { esc: number; over: number; soon: number; all: number };
-    notify?: { operator: boolean; admin: boolean; hse: boolean };
-    deadlines?: {
-      High?: number;
-      Medium?: number;
-      Low?: number;
-      SOS?: number;
-      dueSoon?: number;
-      escalate?: number;
-    };
-  }>("/api/v1/notifications/overdue");
+export type OverdueNotificationsPayload = {
+  items: OverdueNotificationItem[];
+  counts: { esc: number; over: number; soon: number; report?: number; all: number };
+  /** Unfiltered SLA totals (before role / notify-toggle filtering). */
+  system_counts?: { esc: number; over: number; soon: number; all: number };
+  notify?: { operator: boolean; admin: boolean; hse: boolean };
+  deadlines?: {
+    High?: number;
+    Medium?: number;
+    Low?: number;
+    SOS?: number;
+    dueSoon?: number;
+    escalate?: number;
+  };
+};
+
+let overdueInflight: Promise<OverdueNotificationsPayload> | null = null;
+let overdueFollowup: Promise<OverdueNotificationsPayload> | null = null;
+let overdueSession = "";
+let overdueFollowupSession = "";
+
+function currentOverdueSession(): string {
+  return getToken() || "";
+}
+
+function startOverdueNotifications(): Promise<OverdueNotificationsPayload> {
+  const session = currentOverdueSession();
+  overdueSession = session;
+  const pending = request<OverdueNotificationsPayload>("/api/v1/notifications/overdue").finally(
+    () => {
+      if (overdueInflight === pending) overdueInflight = null;
+    },
+  );
+  overdueInflight = pending;
+  return pending;
+}
+
+/** Share an in-flight notification read. `fresh` waits, then loads again after a change. */
+export const fetchOverdueNotifications = (options?: { fresh?: boolean }) => {
+  const session = currentOverdueSession();
+  if (overdueSession !== session) {
+    overdueInflight = null;
+    overdueFollowup = null;
+    overdueSession = session;
+    overdueFollowupSession = "";
+  }
+  if (!overdueInflight) return startOverdueNotifications();
+  if (!options?.fresh) return overdueInflight;
+  if (!overdueFollowup || overdueFollowupSession !== session) {
+    overdueFollowupSession = session;
+    const waitingOn = overdueInflight;
+    overdueFollowup = waitingOn
+      .catch(() => undefined)
+      .then(() => {
+        if (overdueFollowupSession === session) overdueFollowup = null;
+        if (currentOverdueSession() !== session) return startOverdueNotifications();
+        return startOverdueNotifications();
+      });
+  }
+  return overdueFollowup;
+};
 
 /** Tell the shell to refresh the notifications badge / panel. */
 export function notifyCasesChanged() {
