@@ -582,6 +582,16 @@ export const fetchAssets = (params?: {
   }>(`/api/v1/assets${qs ? `?${qs}` : ""}`);
 };
 
+export const addAsset = (body: {
+  asset_number: string;
+  asset_category: string;
+  asset_type: string;
+}) =>
+  request<AssetItem>("/api/v1/assets", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
 export const fetchReports = () => request<ReportsPayload>("/api/v1/reports");
 export const fetchPerformance = (
   params: {

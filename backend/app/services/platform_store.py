@@ -16,7 +16,7 @@ from threading import RLock
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import text
+from sqlalchemy import func, text
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.config import get_settings
@@ -1509,6 +1509,53 @@ class PlatformStore:
                 }
                 for row in rows
             ]
+
+    def add_asset(self, asset_number: str, asset_category: str, asset_type: str) -> dict:
+        """Register a new asset number against an existing category and type."""
+        number = (asset_number or "").strip()
+        category = (asset_category or "").strip()
+        kind = (asset_type or "").strip()
+        if not number:
+            raise ValueError("Asset number is required.")
+        if not category:
+            raise ValueError("Asset category is required.")
+        if not kind:
+            raise ValueError("Asset type is required.")
+        categories = {
+            str(item.get("label") or "").strip()
+            for item in self.catalog.get("vehicle_type")
+            if item.get("is_active", True)
+        }
+        types = {
+            str(item.get("label") or "").strip()
+            for item in self.catalog.get("model")
+            if item.get("is_active", True)
+        }
+        if category not in categories:
+            raise ValueError("Choose an asset category from the current list.")
+        if kind not in types:
+            raise ValueError("Choose an asset type from the current list.")
+        with self._lock, self._sessions() as session:
+            existing = (
+                session.query(AssetClassificationRow)
+                .filter(func.lower(AssetClassificationRow.asset_number) == number.lower())
+                .first()
+            )
+            if existing is not None:
+                raise ValueError("That asset number is already in the asset list.")
+            session.add(
+                AssetClassificationRow(
+                    asset_number=number,
+                    asset_category=category,
+                    asset_type=kind,
+                )
+            )
+            session.commit()
+        return {
+            "asset_number": number,
+            "asset_category": category,
+            "asset_type": kind,
+        }
 
     def asset_meta(self) -> dict:
         with self._sessions() as session:

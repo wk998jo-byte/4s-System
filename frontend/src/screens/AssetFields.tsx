@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { subscribeLists } from "../api/lists";
 import { fetchAssets, type AssetItem, type AssetMetaCategory } from "../api/scc";
 import { useList } from "./shared";
 
@@ -24,9 +25,12 @@ export function AssetFields({
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [revision, setRevision] = useState(0);
   const rootRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const listboxId = useId();
+
+  useEffect(() => subscribeLists(() => setRevision((value) => value + 1)), []);
 
   useEffect(() => {
     let cancelled = false;
@@ -43,7 +47,7 @@ export function AssetFields({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [revision]);
 
   useEffect(() => {
     if (!open) return;
